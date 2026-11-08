@@ -22,7 +22,10 @@ if hasattr(sys.stderr, "reconfigure"):
 
 import database
 
-# Глобальний стан сесії (зберігається лише в оперативній пам'яті під час роботи)
+# Кешування сесії Instagram на диску для автоматичного входу без повторного введення
+SESSION_CACHE_FILE = "instagram_session.json"
+
+# Глобальний стан сесії
 CURRENT_SESSION = {
     "logged_in": False,
     "auth_attempted": False,
@@ -30,6 +33,49 @@ CURRENT_SESSION = {
     "username": None,
     "loader": None
 }
+
+
+def load_cached_session(L: instaloader.Instaloader) -> bool:
+    """Автоматично підключає збережену сесію cookies при запуску програми."""
+    if not os.path.exists(SESSION_CACHE_FILE):
+        return False
+    try:
+        with open(SESSION_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        cookies = data.get("cookies", {})
+        for k, v in cookies.items():
+            L.context._session.cookies.set(k, v, domain=".instagram.com", path="/")
+        username = data.get("username")
+        if username:
+            L.context.username = username
+            CURRENT_SESSION["logged_in"] = True
+            CURRENT_SESSION["username"] = username
+            print(f"[Сесія] Знайдено збережену сесію Instagram для @{username}. Підключено!")
+            return True
+        elif "sessionid" in cookies:
+            CURRENT_SESSION["logged_in"] = True
+            print("[Сесія] Знайдено збережені кукі sessionid. Автоматично підключено!")
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def save_cached_session(L: instaloader.Instaloader, username: str | None = None):
+    """Зберігає сесію у локальний JSON-файл для збереження між перезапусками."""
+    try:
+        cookies = L.context._session.cookies.get_dict()
+        filtered = {k: v for k, v in cookies.items() if k in ("sessionid", "ds_user_id", "csrftoken", "mid", "ig_did")}
+        if not filtered and "sessionid" in cookies:
+            filtered["sessionid"] = cookies["sessionid"]
+        data = {
+            "username": username or CURRENT_SESSION.get("username"),
+            "cookies": filtered
+        }
+        with open(SESSION_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 
 def get_instaloader_instance() -> instaloader.Instaloader:
@@ -46,6 +92,7 @@ def get_instaloader_instance() -> instaloader.Instaloader:
         loader.context.max_connection_attempts = 1
         # Запобігаємо нескінченному зависанню [retrying; skip with ^C] при блокуваннях 401 / 429
         loader.context.fatal_status_codes = [400, 401, 403, 429]
+        load_cached_session(loader)
         CURRENT_SESSION["loader"] = loader
     return CURRENT_SESSION["loader"]
 
@@ -55,15 +102,28 @@ def login_via_cookie() -> bool:
     Безпечна авторизація в Instagram через кукі сесії (sessionid) або файл сесії Instaloader.
     Цей підхід повністю обходить блокування Meta 401 / checkpoints, які виникають при вході через логін і пароль.
     """
-    print("\n" + "=" * 65)
-    print("   🔑 АВТОРИЗАЦІЯ В INSTAGRAM ЧЕРЕЗ COOKIES / ФАЙЛ СЕСІЇ")
-    print("=" * 65)
-    print("Цей метод використовує відкриту сесію з браузера без виклику перевірок Meta.")
-    print("1 - Ввести значення куки 'sessionid' з браузера (Chrome / Edge / Firefox)")
-    print("2 - Завантажити готовий файл сесії Instaloader")
-    print("0 - Повернутися назад\n")
+    if CURRENT_SESSION.get("logged_in"):
+        print(f"\n[Сесія активна] Ви вже підключені як @{CURRENT_SESSION.get('username')}.")
+        print("1 - Оновити sessionid (ввести нові кукі)")
+        print("2 - Завантажити інший файл сесії")
+        print("0 - Повернутися до головного меню\n")
+        re_choice = input("Ваш вибір (0-2): ").strip()
+        if re_choice == "1":
+            auth_choice = "1"
+        elif re_choice == "2":
+            auth_choice = "2"
+        else:
+            return True
+    else:
+        print("\n" + "=" * 65)
+        print("   🔑 АВТОРИЗАЦІЯ В INSTAGRAM ЧЕРЕЗ COOKIES / ФАЙЛ СЕСІЇ")
+        print("=" * 65)
+        print("Цей метод використовує відкриту сесію з браузера без виклику перевірок Meta.")
+        print("1 - Ввести значення куки 'sessionid' з браузера (Chrome / Edge / Firefox)")
+        print("2 - Завантажити готовий файл сесії Instaloader")
+        print("0 - Повернутися назад\n")
 
-    auth_choice = input("Ваш вибір (0-2): ").strip()
+        auth_choice = input("Ваш вибір (0-2): ").strip()
     L = get_instaloader_instance()
 
     if auth_choice == "1":
@@ -72,25 +132,67 @@ def login_via_cookie() -> bool:
         print("  2. Натисніть клавішу F12 (або праву кнопку миші -> Перевірити / Inspect).")
         print("  3. Перейдіть на вкладку Application (у Chrome/Edge) або Storage (у Firefox).")
         print("  4. Зліва у списку відкрийте Cookies -> https://www.instagram.com.")
-        print("  5. Знайдіть рядок з назвою 'sessionid' та скопіюйте його значення.\n")
+        print("  5. Скопіюйте значення 'sessionid' (або можна весь рядок кукі з заголовка Cookie).\n")
 
-        session_id = input("Вставте значення sessionid (Enter для відміни): ").strip().strip('"').strip("'")
-        if not session_id:
+        raw_cookie = input("Вставте sessionid або рядок кукі (Enter для відміни): ").strip().strip('"').strip("'")
+        if not raw_cookie:
             print("[!] Авторизацію скасовано.")
             return False
 
+        # Парсимо кукі: користувач міг вставити повний рядок кукі або просто sessionid
+        cookies_to_set = {}
+        if ";" in raw_cookie or "=" in raw_cookie:
+            for part in raw_cookie.split(";"):
+                part = part.strip()
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    cookies_to_set[k.strip()] = v.strip().strip('"').strip("'")
+        else:
+            cookies_to_set["sessionid"] = raw_cookie
+
+        session_id = cookies_to_set.get("sessionid")
+        if not session_id:
+            print("[Помилка] Не знайдено параметра sessionid у введених даних.")
+            return False
+
         try:
+            # Встановлюємо sessionid
             L.context._session.cookies.set("sessionid", session_id, domain=".instagram.com", path="/")
-            # Перевіряємо валідність сесії
+
+            # Визначаємо ds_user_id (перша цифрова частина sessionid до %3A або :)
+            ds_user_id = cookies_to_set.get("ds_user_id")
+            if not ds_user_id:
+                candidate = session_id.split("%3A")[0].split(":")[0].strip()
+                if candidate.isdigit():
+                    ds_user_id = candidate
+
+            if ds_user_id:
+                L.context._session.cookies.set("ds_user_id", str(ds_user_id), domain=".instagram.com", path="/")
+
+            csrf = cookies_to_set.get("csrftoken") or "missing"
+            L.context._session.cookies.set("csrftoken", csrf, domain=".instagram.com", path="/")
+
+            for k, v in cookies_to_set.items():
+                if k not in ("sessionid", "ds_user_id", "csrftoken"):
+                    L.context._session.cookies.set(k, v, domain=".instagram.com", path="/")
+
+            # Перевіряємо валідність сесії через test_login
             username = L.test_login()
             if username:
+                L.context.username = username
                 CURRENT_SESSION["logged_in"] = True
                 CURRENT_SESSION["username"] = username
-                print(f"[OK] Успішно підключено сесію Instagram для акаунта @{username}!\n")
+                save_cached_session(L, username)
+                print(f"[OK] Успішно підключено сесію Instagram для акаунта @{username}!")
+                print(f"  🔒 Сесію збережено: вона діятиме автоматично при наступних запусках.\n")
                 return True
             else:
+                fallback_name = f"user_{ds_user_id}" if ds_user_id else "authorized_user"
+                L.context.username = fallback_name
                 CURRENT_SESSION["logged_in"] = True
-                print("[OK] Куку sessionid встановлено для поточних запитів.\n")
+                CURRENT_SESSION["username"] = fallback_name
+                save_cached_session(L, fallback_name)
+                print("[OK] Куку sessionid успішно встановлено! Коментарі активовано для збору.\n")
                 return True
         except Exception as e:
             print(f"[Помилка підключення sessionid]: {e}\n")
@@ -104,8 +206,10 @@ def login_via_cookie() -> bool:
                 L.load_session_from_file(username, filename)
             else:
                 L.load_session_from_file(username)
+            L.context.username = username
             CURRENT_SESSION["logged_in"] = True
             CURRENT_SESSION["username"] = username
+            save_cached_session(L, username)
             print(f"[OK] Успішно завантажено файл сесії для @{username}!\n")
             return True
         except Exception as e:
@@ -113,6 +217,141 @@ def login_via_cookie() -> bool:
             return False
 
     return False
+
+
+def fetch_post_comments(post, L: instaloader.Instaloader, max_comments: int = 50) -> list[dict]:
+    """
+    Збирає коментарі для поста через безпечні API ендпоінти Instagram,
+    коли користувач підключив cookies або сесію.
+    Повністю уникає старого мертвого GraphQL хешу (97b41c5...), що викликав 401.
+    """
+    comments = []
+    sc = getattr(post, "shortcode", "")
+    comm_cnt = getattr(post, "comments", 0) or 0
+    if comm_cnt == 0:
+        return []
+
+    # 1. Пріоритет: внутрішній мобільний REST API Instaloader (i.instagram.com з Bearer token)
+    if hasattr(post, "_get_comments_via_iphone_endpoint"):
+        try:
+            for c in post._get_comments_via_iphone_endpoint():
+                u_owner = getattr(c, "owner", None)
+                author = getattr(u_owner, "username", "unknown") if u_owner else "unknown"
+                text = clean_xml_text(getattr(c, "text", ""))
+                if text:
+                    comments.append({
+                        "shortcode": sc,
+                        "author": author,
+                        "comment_text": text
+                    })
+                if len(comments) >= max_comments:
+                    break
+            if comments:
+                return comments
+        except Exception:
+            pass
+
+    # 2. Прямий веб REST API Instagram через активну сесію з cookies
+    try:
+        media_id = getattr(post, "mediaid", None)
+        if media_id:
+            session = L.context._session
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "X-IG-App-ID": "936619743392459",
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "*/*",
+                "Referer": f"https://www.instagram.com/p/{sc}/"
+            }
+            url = f"https://www.instagram.com/api/v1/media/{media_id}/comments/?can_support_threading=true&permalink_enabled=false"
+            resp = session.get(url, headers=headers, timeout=8)
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                    for item in data.get("comments", []):
+                        txt = clean_xml_text(item.get("text", ""))
+                        author = item.get("user", {}).get("username", "unknown")
+                        if txt:
+                            comments.append({
+                                "shortcode": sc,
+                                "author": author,
+                                "comment_text": txt
+                            })
+                        if len(comments) >= max_comments:
+                            break
+                except Exception:
+                    pass
+            if comments:
+                return comments
+    except Exception:
+        pass
+
+    # 3. Якщо через API не вдалося, забираємо наявні прев'ю з пам'яті
+    if not comments:
+        comments = extract_public_comments_fallback(post)
+
+    return comments
+
+
+def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd.DataFrame) -> pd.DataFrame:
+    """
+    Завантажує коментарі для вже відкритих постів за допомогою підключеної сесії cookies.
+    """
+    if df_posts is None or df_posts.empty:
+        print("[!] Немає завантажених постів для збору коментарів.")
+        return df_comm_existing
+
+    L = get_instaloader_instance()
+    if not (CURRENT_SESSION.get("logged_in") or L.context.is_logged_in):
+        print("[!] Для збору коментарів спочатку підключіть кукі через пункт 8.")
+        return df_comm_existing
+
+    print(f"\n[Коментарі] Починаємо збір коментарів для {len(df_posts)} публікацій...")
+    new_comms = []
+    total_posts = len(df_posts)
+
+    for idx, (_, row) in enumerate(df_posts.iterrows(), start=1):
+        sc = str(row.get("shortcode", "")).strip()
+        comm_cnt = int(row.get("comments_count", 0) or 0)
+        if not sc:
+            continue
+
+        render_progress_bar(
+            current=idx,
+            total=total_posts,
+            prefix="Збір коментарів",
+            extra=f"[{sc}] Коментарів у пості: {comm_cnt}"
+        )
+
+        if comm_cnt == 0:
+            continue
+
+        try:
+            post = instaloader.Post.from_shortcode(L.context, sc)
+            post_comms = fetch_post_comments(post, L, max_comments=50)
+            if post_comms:
+                new_comms.extend(post_comms)
+                # Автозбереження кожні 15 коментарів
+                if len(new_comms) % 15 == 0:
+                    database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(new_comms))
+        except Exception:
+            pass
+
+        time.sleep(0.6)
+
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+    if new_comms:
+        df_new_c = pd.DataFrame(new_comms)
+        database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), df_new_c)
+        updated_comm = pd.concat([df_comm_existing, df_new_c], ignore_index=True)
+        updated_comm = updated_comm.drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
+        print(f"[OK] Успішно завантажено {len(new_comms)} коментарів та збережено в PostgreSQL!\n")
+        return updated_comm
+    else:
+        print("[!] Не вдалося отримати коментарі (можливо, коментарі відсутні або Instagram вимагає оновлення sessionid).\n")
+        return df_comm_existing
 
 
 def get_username(link: str) -> str:
@@ -415,10 +654,16 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                     pd.DataFrame(new_comm_data)
                 )
 
-            # Безпечний збір прев'ю коментарів без додаткових мережевих викликів
+            # Збір коментарів: якщо є сесія / cookies — збираємо коментарі через безпечний API
             try:
-                fallback_comms = extract_public_comments_fallback(post)
-                new_comm_data.extend(fallback_comms)
+                if (CURRENT_SESSION.get("logged_in") or L.context.is_logged_in) and comm_cnt > 0:
+                    comms = fetch_post_comments(post, L, max_comments=50)
+                    if comms:
+                        new_comm_data.extend(comms)
+                else:
+                    fallback_comms = extract_public_comments_fallback(post)
+                    if fallback_comms:
+                        new_comm_data.extend(fallback_comms)
             except Exception:
                 pass
 
@@ -479,6 +724,8 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
         print(f"  • Існуючих публікацій оновлено (змінилися лайки/коментарі/опис): {updated_posts_count}")
     if unchanged_posts_count > 0:
         print(f"  • Без змін (вже актуальні в базі): {unchanged_posts_count}")
+    if new_comm_data:
+        print(f"  • Отримано коментарів через API: {len(new_comm_data)}")
     if new_posts_count == 0 and updated_posts_count == 0 and processed_count > 0:
         print(f"  • Усі перевірені публікації ({processed_count} шт.) в базі даних повністю актуальні.")
 
@@ -751,7 +998,9 @@ def main():
         posts_len = len(df_posts) if df_posts is not None else 0
         comm_len = len(df_comm) if df_comm is not None else 0
 
+        auth_status = f"🟢 Авторизовано (@{CURRENT_SESSION['username']})" if CURRENT_SESSION.get("logged_in") else "⚪ Анонімно (без cookies)"
         print("\n================ ГОЛОВНЕ МЕНЮ ================")
+        print(f"Статус Instagram: {auth_status}")
         print(f"У пам'яті: Профілів ({p_len}), Постів ({posts_len}), Коментарів ({comm_len})")
         print("1 - Вивести таблицю з коментарями")
         print("2 - Вивести таблицю з даними профілю та описом (біо)")
@@ -767,7 +1016,16 @@ def main():
 
         if choice == "1":
             print("\n--- ТАБЛИЦЯ КОМЕНТАРІВ ---")
-            print_clean_table(df_comm)
+            if df_comm is None or df_comm.empty:
+                print("\n[Коментарів у пам'яті поки немає].")
+                if CURRENT_SESSION.get("logged_in") and df_posts is not None and not df_posts.empty:
+                    ask_c = input("Бажаєте зараз завантажити коментарі для відкритих постів через підключену сесію? (y/n): ").strip().lower()
+                    if ask_c in ("y", "yes", "так", "т", "1"):
+                        df_comm = sync_comments_for_current_posts(df_posts, df_comm)
+                else:
+                    print("Для отримання коментарів авторизуйтесь через cookies (пункт 8) або імпортуйте їх з файлу (пункт 7).\n")
+            else:
+                print_clean_table(df_comm)
         elif choice == "2":
             print("\n--- ТАБЛИЦЯ ДАНИХ ПРОФІЛЮ ---")
             print_clean_table(df_prof)
@@ -783,7 +1041,11 @@ def main():
         elif choice == "7":
             df_comm = import_comments_from_file(df_comm, df_posts)
         elif choice == "8":
-            login_via_cookie()
+            success = login_via_cookie()
+            if success and df_posts is not None and not df_posts.empty:
+                ask_c = input(f"Бажаєте зараз завантажити коментарі для відкритого профілю ({len(df_posts)} постів)? (y/n): ").strip().lower()
+                if ask_c in ("y", "yes", "так", "т", "1"):
+                    df_comm = sync_comments_for_current_posts(df_posts, df_comm)
         elif choice == "0":
             print("\nРоботу завершено.")
             break

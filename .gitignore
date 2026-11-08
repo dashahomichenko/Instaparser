@@ -8,3 +8,5 @@ __pycache__/
 *.xlsx
 *.csv
 temp_report.docx
+instagram_session.json
+session-*

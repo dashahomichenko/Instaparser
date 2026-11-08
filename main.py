@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import json
 import time
 import getpass
 import pandas as pd
@@ -23,7 +24,7 @@ if hasattr(sys.stderr, "reconfigure"):
 import database
 
 # Кешування сесії Instagram на диску для автоматичного входу без повторного введення
-SESSION_CACHE_FILE = "instagram_session.json"
+SESSION_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instagram_session.json")
 
 # Глобальний стан сесії
 CURRENT_SESSION = {
@@ -44,6 +45,7 @@ def load_cached_session(L: instaloader.Instaloader) -> bool:
             data = json.load(f)
         cookies = data.get("cookies", {})
         for k, v in cookies.items():
+            L.context._session.cookies[k] = v
             L.context._session.cookies.set(k, v, domain=".instagram.com", path="/")
         username = data.get("username")
         if username:
@@ -95,6 +97,31 @@ def get_instaloader_instance() -> instaloader.Instaloader:
         load_cached_session(loader)
         CURRENT_SESSION["loader"] = loader
     return CURRENT_SESSION["loader"]
+
+
+def shortcode_to_mediaid(code: str) -> int:
+    """Конвертує shortcode Instagram у числовий media_id за прямим алгоритмом base64."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    media_id = 0
+    for letter in str(code).strip():
+        if letter in alphabet:
+            media_id = (media_id * 64) + alphabet.index(letter)
+    return media_id
+
+
+def check_login_via_api(L: instaloader.Instaloader) -> str | None:
+    """
+    Перевіряє валідність сесії та повертає нікнейм користувача через мобільний REST API Instagram.
+    Повністю позбавлений застарілих GraphQL-запитів, тому не викликає помилок JSONDecodeError.
+    """
+    try:
+        res = L.context.get_iphone_json("api/v1/accounts/current_user/?edit=true", {})
+        if res.get("status") == "ok":
+            user = res.get("user", {})
+            return user.get("username")
+    except Exception:
+        pass
+    return None
 
 
 def login_via_cookie() -> bool:
@@ -176,8 +203,8 @@ def login_via_cookie() -> bool:
                 if k not in ("sessionid", "ds_user_id", "csrftoken"):
                     L.context._session.cookies.set(k, v, domain=".instagram.com", path="/")
 
-            # Перевіряємо валідність сесії через test_login
-            username = L.test_login()
+            # Перевіряємо валідність сесії через надійний REST API
+            username = check_login_via_api(L)
             if username:
                 L.context.username = username
                 CURRENT_SESSION["logged_in"] = True
@@ -192,7 +219,7 @@ def login_via_cookie() -> bool:
                 CURRENT_SESSION["logged_in"] = True
                 CURRENT_SESSION["username"] = fallback_name
                 save_cached_session(L, fallback_name)
-                print("[OK] Куку sessionid успішно встановлено! Коментарі активовано для збору.\n")
+                print(f"[OK] Куку sessionid успішно встановлено (@{fallback_name})! Коментарі активовано для збору.\n")
                 return True
         except Exception as e:
             print(f"[Помилка підключення sessionid]: {e}\n")
@@ -219,78 +246,57 @@ def login_via_cookie() -> bool:
     return False
 
 
-def fetch_post_comments(post, L: instaloader.Instaloader, max_comments: int = 50) -> list[dict]:
+def fetch_comments_by_shortcode(sc: str, L: instaloader.Instaloader, max_comments: int = 50) -> list[dict]:
     """
-    Збирає коментарі для поста через безпечні API ендпоінти Instagram,
-    коли користувач підключив cookies або сесію.
-    Повністю уникає старого мертвого GraphQL хешу (97b41c5...), що викликав 401.
+    Надійно збирає коментарі для поста безпосередньо за шорткодом через офіційний REST API Instagram.
+    Повністю уникає виклику Post.from_shortcode() та застарілого GraphQL, усуваючи помилку JSONDecodeError.
     """
-    comments = []
-    sc = getattr(post, "shortcode", "")
-    comm_cnt = getattr(post, "comments", 0) or 0
-    if comm_cnt == 0:
+    sc = str(sc).strip()
+    if not sc:
+        return []
+    media_id = shortcode_to_mediaid(sc)
+    if not media_id:
         return []
 
-    # 1. Пріоритет: внутрішній мобільний REST API Instaloader (i.instagram.com з Bearer token)
-    if hasattr(post, "_get_comments_via_iphone_endpoint"):
-        try:
-            for c in post._get_comments_via_iphone_endpoint():
-                u_owner = getattr(c, "owner", None)
-                author = getattr(u_owner, "username", "unknown") if u_owner else "unknown"
-                text = clean_xml_text(getattr(c, "text", ""))
-                if text:
+    comments = []
+    try:
+        res = L.context.get_iphone_json(f"api/v1/media/{media_id}/comments/", {"can_support_threading": "true"})
+        if res.get("status") == "ok":
+            raw_list = res.get("comments", [])
+            for item in raw_list:
+                txt = clean_xml_text(item.get("text", ""))
+                author = item.get("user", {}).get("username", "unknown")
+                if txt:
                     comments.append({
                         "shortcode": sc,
                         "author": author,
-                        "comment_text": text
+                        "comment_text": txt
                     })
+                # Також збираємо дочірні відповіді на коментарі
+                for child in item.get("preview_child_comments", []):
+                    c_txt = clean_xml_text(child.get("text", ""))
+                    c_author = child.get("user", {}).get("username", "unknown")
+                    if c_txt:
+                        comments.append({
+                            "shortcode": sc,
+                            "author": c_author,
+                            "comment_text": c_txt
+                        })
                 if len(comments) >= max_comments:
                     break
-            if comments:
-                return comments
-        except Exception:
-            pass
-
-    # 2. Прямий веб REST API Instagram через активну сесію з cookies
-    try:
-        media_id = getattr(post, "mediaid", None)
-        if media_id:
-            session = L.context._session
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "X-IG-App-ID": "936619743392459",
-                "X-Requested-With": "XMLHttpRequest",
-                "Accept": "*/*",
-                "Referer": f"https://www.instagram.com/p/{sc}/"
-            }
-            url = f"https://www.instagram.com/api/v1/media/{media_id}/comments/?can_support_threading=true&permalink_enabled=false"
-            resp = session.get(url, headers=headers, timeout=8)
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                    for item in data.get("comments", []):
-                        txt = clean_xml_text(item.get("text", ""))
-                        author = item.get("user", {}).get("username", "unknown")
-                        if txt:
-                            comments.append({
-                                "shortcode": sc,
-                                "author": author,
-                                "comment_text": txt
-                            })
-                        if len(comments) >= max_comments:
-                            break
-                except Exception:
-                    pass
-            if comments:
-                return comments
     except Exception:
         pass
 
-    # 3. Якщо через API не вдалося, забираємо наявні прев'ю з пам'яті
-    if not comments:
-        comments = extract_public_comments_fallback(post)
-
     return comments
+
+
+def fetch_post_comments(post, L: instaloader.Instaloader, max_comments: int = 50) -> list[dict]:
+    """Збирає коментарі для поста через fetch_comments_by_shortcode з резервним зчитуванням прев'ю."""
+    sc = getattr(post, "shortcode", "")
+    comms = fetch_comments_by_shortcode(sc, L, max_comments=max_comments)
+    if not comms:
+        comms = extract_public_comments_fallback(post)
+    return comms
 
 
 def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd.DataFrame) -> pd.DataFrame:
@@ -320,15 +326,14 @@ def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd
             current=idx,
             total=total_posts,
             prefix="Збір коментарів",
-            extra=f"[{sc}] Коментарів у пості: {comm_cnt}"
+            extra=f"[{sc}] Очікується коментарів: {comm_cnt}"
         )
 
         if comm_cnt == 0:
             continue
 
         try:
-            post = instaloader.Post.from_shortcode(L.context, sc)
-            post_comms = fetch_post_comments(post, L, max_comments=50)
+            post_comms = fetch_comments_by_shortcode(sc, L, max_comments=50)
             if post_comms:
                 new_comms.extend(post_comms)
                 # Автозбереження кожні 15 коментарів
@@ -337,7 +342,7 @@ def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd
         except Exception:
             pass
 
-        time.sleep(0.6)
+        time.sleep(0.4)
 
     sys.stdout.write("\n")
     sys.stdout.flush()

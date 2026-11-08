@@ -2,6 +2,7 @@ import os
 import sys
 import re
 import time
+import getpass
 import pandas as pd
 import instaloader
 from docx import Document
@@ -20,6 +21,82 @@ if hasattr(sys.stderr, "reconfigure"):
         pass
 
 import database
+
+# Глобальний стан сесії (зберігається лише в оперативній пам'яті під час роботи)
+CURRENT_SESSION = {
+    "logged_in": False,
+    "auth_attempted": False,
+    "loader": None
+}
+
+
+def get_instaloader_instance() -> instaloader.Instaloader:
+    """Повертає об'єкт Instaloader, зберігаючи авторизацію в оперативній пам'яті."""
+    if CURRENT_SESSION["loader"] is None:
+        CURRENT_SESSION["loader"] = instaloader.Instaloader(
+            download_pictures=False,
+            download_videos=False,
+            download_video_thumbnails=False,
+            save_metadata=False,
+            quiet=True
+        )
+    return CURRENT_SESSION["loader"]
+
+
+def request_instagram_login(L: instaloader.Instaloader) -> bool:
+    """
+    Запитує облікові дані, якщо Instagram блокує доступ до коментарів без входу.
+    Важливо: облікові дані НІДЕ не зберігаються і не записуються в базу даних!
+    """
+    if CURRENT_SESSION["logged_in"]:
+        return True
+    if CURRENT_SESSION["auth_attempted"]:
+        return False
+
+    CURRENT_SESSION["auth_attempted"] = True
+
+    print("\n" + "=" * 65)
+    print("   [!] ДЛЯ ЗАВАНТАЖЕННЯ КОМЕНТАРІВ НЕОБХІДНА АВТОРИЗАЦІЯ")
+    print("=" * 65)
+    print("Instagram приховує коментарі від анонімних запитів.")
+    print("🔒 Ваші дані щодо профілю ніде не зберігаються в цілях безпеки")
+    print("   (вони використовуються виключно в пам'яті під час цієї сесії).")
+    print("   Натисніть Enter без вводу логіну, щоб пропустити вхід.\n")
+
+    login_user = input("Профіль в Instagram (нікнейм): ").strip()
+    if not login_user:
+        print("[!] Авторизацію пропущено. Продовжуємо збір публічних прев'ю без входу.\n")
+        return False
+
+    try:
+        login_pass = getpass.getpass("Пароль в Instagram: ").strip()
+    except Exception:
+        login_pass = input("Пароль в Instagram: ").strip()
+
+    if not login_pass:
+        print("[!] Пароль не введено. Продовжуємо без авторизації.\n")
+        return False
+
+    print(f"Виконуємо авторизацію під акаунтом @{login_user}...")
+    try:
+        L.login(login_user, login_pass)
+        CURRENT_SESSION["logged_in"] = True
+        print("[OK] Успішно авторизовано! Тепер коментарі доступні для збору.\n")
+        return True
+    except instaloader.exceptions.TwoFactorAuthRequiredException:
+        code = input("Введіть код двофакторної автентифікації (2FA): ").strip()
+        try:
+            L.two_factor_login(code)
+            CURRENT_SESSION["logged_in"] = True
+            print("[OK] 2FA успішно пройдено! Продовжуємо збір коментарів.\n")
+            return True
+        except Exception as e:
+            print(f"[Помилка 2FA]: {e}\n")
+            return False
+    except Exception as e:
+        print(f"[Помилка авторизації]: {e}")
+        print("[!] Продовжуємо роботу в анонімному режимі (коментарі будуть обмежені).\n")
+        return False
 
 
 def get_username(link: str) -> str:
@@ -155,6 +232,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
     Автоматично дістає дані з PostgreSQL.
     Якщо в БД даних немає або не вистачає потрібної кількості постів —
     програма САМОСТІЙНО довантажує лише відсутні пости з Instagram без зайвих запитань.
+    Якщо коментарі закриті — пропонує безпечну авторизацію (пароль ніде не зберігається).
     """
     username = get_username(url)
     print(f"\n[Перевірка] Перевіряємо наявність даних для @{username} у базі PostgreSQL...")
@@ -183,13 +261,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
     new_prof_data, new_posts_data, new_comm_data = [], [], []
 
     try:
-        L = instaloader.Instaloader(
-            download_pictures=False,
-            download_videos=False,
-            download_video_thumbnails=False,
-            save_metadata=False,
-            quiet=True
-        )
+        L = get_instaloader_instance()
 
         profile = instaloader.Profile.from_username(L.context, username)
         followers = profile.followers or 0
@@ -205,7 +277,6 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
             "profile_url": f"https://www.instagram.com/{profile.username}/"
         })
 
-        closed_comments_warned = False
         collected_total_posts = len(db_posts)
 
         for post in profile.get_posts():
@@ -230,25 +301,41 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                 "comments_count": comm_cnt,
                 "post_url": post_url
             })
-            print(f"  -> [Довантажено новий пост {collected_total_posts}]: [{sc}] (Лайків: {likes})")
+            print(f"  -> [Довантажено новий пост {collected_total_posts}]: [{sc}] (Лайків: {likes}, Коментарів: {comm_cnt})")
 
             # Збір коментарів для нового поста
             collected_for_post = 0
-            try:
-                for comm in post.get_comments():
-                    new_comm_data.append({
-                        "shortcode": sc,
-                        "author": comm.owner.username,
-                        "comment_text": clean_xml_text(comm.text)
-                    })
-                    collected_for_post += 1
-            except Exception:
-                fallback_comms = extract_public_comments_fallback(post)
-                new_comm_data.extend(fallback_comms)
-                collected_for_post += len(fallback_comms)
-                if not closed_comments_warned and collected_for_post == 0:
-                    print("  [!] Instagram приховує повний список коментарів без входу (доступний імпорт із файлу у пункті 7).")
-                    closed_comments_warned = True
+
+            # Спроба зібрати коментарі
+            while True:
+                try:
+                    for comm in post.get_comments():
+                        new_comm_data.append({
+                            "shortcode": sc,
+                            "author": comm.owner.username,
+                            "comment_text": clean_xml_text(comm.text)
+                        })
+                        collected_for_post += 1
+                    break
+                except (instaloader.exceptions.LoginRequiredException,
+                        instaloader.exceptions.QueryReturnedForbiddenException,
+                        instaloader.exceptions.QueryReturnedBadRequestException):
+                    # Якщо Instagram вимагає вхід, пропонуємо безпечно ввести логін/пароль
+                    if not CURRENT_SESSION["logged_in"] and not CURRENT_SESSION["auth_attempted"]:
+                        if request_instagram_login(L):
+                            # Успішно увійшли — повторюємо спробу збору коментарів для цього ж поста
+                            continue
+                    
+                    # Якщо авторизація не відбулась — беремо доступні публічні прев'ю-коментарі
+                    fallback_comms = extract_public_comments_fallback(post)
+                    new_comm_data.extend(fallback_comms)
+                    collected_for_post += len(fallback_comms)
+                    break
+                except Exception:
+                    fallback_comms = extract_public_comments_fallback(post)
+                    new_comm_data.extend(fallback_comms)
+                    collected_for_post += len(fallback_comms)
+                    break
 
             time.sleep(1.0)
             if max_posts is not None and collected_total_posts >= max_posts:

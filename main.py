@@ -406,7 +406,16 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
 
     try:
         if file_path.endswith(".csv"):
-            raw_df = pd.read_csv(file_path)
+            raw_df = None
+            for enc in ("utf-8-sig", "utf-8", "cp1251", "latin1"):
+                try:
+                    raw_df = pd.read_csv(file_path, encoding=enc)
+                    break
+                except Exception:
+                    continue
+            if raw_df is None:
+                print("[Помилка] Не вдалося розпізнати кодування CSV файлу.")
+                return df_comm_existing
         elif file_path.endswith((".xlsx", ".xls")):
             raw_df = pd.read_excel(file_path)
         elif file_path.endswith(".json"):

@@ -988,15 +988,30 @@ def main():
     else:
         print("[БД] Docker офлайн — дані зберігаються в оперативній пам'яті (Pandas).")
 
-    print("\nЯк завантажити початкові дані?")
-    print("1 - Ввести посилання на профіль Instagram")
-    print("2 - Завантажити готові тестові дані (без очікування)")
-    start_choice = input("Ваш вибір (1 або 2): ").strip()
+    # Ініціалізація сесії та перевірка збережених cookies
+    get_instaloader_instance()
 
-    if start_choice == "1":
-        df_prof, df_posts, df_comm = ask_and_get_profile()
-    else:
-        df_prof, df_posts, df_comm = load_demo_data()
+    df_prof, df_posts, df_comm = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    while True:
+        auth_status = f"🟢 Авторизовано (@{CURRENT_SESSION['username']})" if CURRENT_SESSION.get("logged_in") else "⚪ Анонімно (без cookies)"
+        print("\nЯк почати роботу?")
+        print(f"Поточний статус Instagram: {auth_status}")
+        print("1 - Ввести посилання на профіль Instagram (парсинг постів та коментарів)")
+        print("2 - Авторизація через cookies (sessionid) або файл сесії [перед збором даних]")
+        print("3 - Завантажити готові тестові дані (без очікування)")
+        start_choice = input("Ваш вибір (1-3): ").strip()
+
+        if start_choice == "1":
+            df_prof, df_posts, df_comm = ask_and_get_profile()
+            break
+        elif start_choice == "2":
+            login_via_cookie()
+        elif start_choice == "3":
+            df_prof, df_posts, df_comm = load_demo_data()
+            break
+        else:
+            print("Будь ласка, оберіть 1, 2 або 3.")
 
     while True:
         p_len = len(df_prof) if df_prof is not None else 0

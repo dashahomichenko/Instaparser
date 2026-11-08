@@ -1,104 +1,133 @@
-Instaparser
+# Instaparser: Лінгвістичний аналіз текстів з Instagram
 
-Instaparser is a Python console application created for parsing and organizing public information from Instagram, including profile descriptions (bio), post captions, and comments. It automatically stores collected data in a PostgreSQL database (running in Docker) and exports structured reports into .docx, .pdf, .xlsx, and .csv files.
+Курсовий проєкт з комп'ютерної лінгвістики та обробки природної мови (NLP).
+- **Тема роботи:** «Лінгвістичний аналіз текстів, отриманих з Instagram»
+- **Науковий керівник:** Богдан Горон
+- **Технологічний стек:** Python 3.12, PostgreSQL (SQLAlchemy + psycopg2-binary), Pandas, Instaloader, Pymorphy3 (українські словники), Rank-BM25, NetworkX, PyVis, WordCloud, Streamlit.
 
-Features
+---
 
-Profile & Post Parsing: Extracts profile metadata (username, full name, bio, followers count) and all available post captions and metrics by profile URL.
+## 🌟 Можливості системи
 
-Comments Collection & File Import: Fetches available public comments or imports pre-collected comments from .csv, .xlsx, or .json files without requiring an Instagram login.
+1. **Нормалізована клієнт-серверна СКБД PostgreSQL (Docker):**
+   - 3 реляційні таблиці: `profiles`, `posts`, `comments` із зовнішніми ключами (`FOREIGN KEY`) та каскадним видаленням (`ON DELETE CASCADE`).
+   - Захист від дублікатів завдяки обмеженню `UNIQUE(shortcode, author, comment_text)` та механізму `ON CONFLICT (UPSERT)`.
+   - Автономний режим: якщо контейнер Docker зупинено або відсутній, програма не падає, а продовжує стабільно працювати в пам'яті через Pandas DataFrame.
+   - Попередній пошук у базі даних: при введенні посилання програма спершу перевіряє, чи є профіль у базі, і пропонує завантажити його миттєво.
 
-Multi-Format Export: Exports structured data into Word (.docx), PDF (.pdf), Excel (.xlsx with 3 separate sheets), and CSV (.csv) into any chosen folder.
+2. **Збір публічних даних та резервний імпорт:**
+   - Парсинг публічних даних Instagram за допомогою Instaloader (підписники, тексти публікацій, лайки, лічильники коментарів).
+   - Безпечний fallback для витягування доступних публічних прев'ю-коментарів без авторизації.
+   - Імпорт великих масивів коментарів із зовнішніх файлів `.csv`, `.xlsx` або `.json` без прив'язки до лімітів Meta.
 
-PostgreSQL Integration (Optional): Automatically saves profiles, posts, and comments tables to a PostgreSQL Docker container on port 5433.
+3. **Багаторівневий лінгвістичний аналіз (NLP):**
+   - Очищення тексту від посилань, емодзі, зайвої пунктуації.
+   - Виокремлення відмічених користувачів (`@mentions`).
+   - Повноцінна морфологічна лематизація української мови за словником ВЕСУМ за допомогою `Pymorphy3` (зведення слів до нормальної форми, наприклад: *замовила / замовлю ➔ замовити*).
+   - Фільтрація широкого списку українських стоп-слів.
+   - Частотний аналіз окремих лем та словосполучень (біграм).
+   - Генерація наочної Хмари слів (`WordCloud`).
 
-Standalone Mode: Works smoothly on any device even without a database connection (all tables remain accessible in memory for viewing and file export).
+4. **Інформаційний пошук за ймовірнісним алгоритмом Okapi BM25:**
+   - Ранжування текстового корпусу коментарів за оцінкою релевантності `BM25 Score`.
+   - Врахування рідкісності слів (IDF), насичення частоти та нормалізації довжини тексту.
 
-1. Prerequisites & Installation
+5. **OSINT-аналітика та інтерактивний граф зв'язків (NetworkX + PyVis):**
+   - Режим 1: **Мережа згадок `@mentions`** — граф взаємодії користувачів (хто кого тегає), виявлення кластерів друзів та бот-мереж призоловів.
+   - Режим 2: **Смислова мапа «Пости ➔ Ключові леми»** — відображення ключової тематики публікацій.
+   - Картка **«Досьє на користувача»** та таблиця перетину аудиторії між різними публікаціями.
 
-Make sure you have Python 3.12 installed on your computer.
+6. **Модуль проведення розіграшів (Giveaway):**
+   - Гнучкі правила відбору:
+     - Лише унікальні користувачі (1 автор = 1 шанс).
+     - Мінімальна кількість згаданих друзів (@).
+     - Наявність обов'язкового кодового слова чи фрази.
+   - Чесний випадковий вибір переможця та експорт списку допущених учасників.
 
-Open your terminal (Command Prompt, PowerShell, or VS Code Terminal) and install the required libraries using the following command:
+7. **Експорт звітів у 4 формати:**
+   - **Excel (.xlsx з 3 аркушами):** Профіль, Пости, Коментарі з автопідбором ширини колонок.
+   - **CSV:** окремі файли `profiles.csv`, `posts.csv`, `comments.csv`.
+   - **Word (.docx):** охайний структурований звіт, де коментарі розміщуються безпосередньо під кожною публікацією.
+   - **PDF (.pdf):** автоматична конвертація Word-звіту у PDF через `docx2pdf`.
 
-py -3.12 -m pip install pandas instaloader sqlalchemy psycopg2-binary openpyxl python-docx docx2pdf
+---
 
+## 📁 Структура проєкту
 
-(Optional: If you also run the web dashboard version, add streamlit to the command above).
+```text
+Instaparser/
+│
+├── database.py       # Модуль підключення та нормалізованого збереження в PostgreSQL (UPSERT)
+├── nlp_engine.py     # Модуль лінгвістики (Pymorphy3, BM25, NetworkX, PyVis, Giveaway)
+├── main.py           # Консольний інтерфейс застосунку (повне інтерактивне меню)
+├── app.py            # Інтерактивний веб-дашборд у браузері (Streamlit, 4 вкладки)
+├── requirements.txt  # Список залежностей проєкту
+└── README.md         # Документація проєкту
+```
 
-2. Database Setup (PostgreSQL in Docker)
+---
 
-The application connects to a PostgreSQL database named instagram_nlp running on port 5433.
+## 🚀 Встановлення та запуск
 
-First-time setup (create and start the container):
+### 1. Встановлення бібліотек
 
-Make sure Docker Desktop is running, then execute this command in your terminal:
+Переконайтеся, що на комп'ютері встановлено **Python 3.12**.
 
-docker run --name instagram_postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=instagram_nlp -p 5433:5432 -v instagram_pgdata:/var/lib/postgresql/data -d postgres:16
+Виконайте команду у терміналі (PowerShell, CMD або VS Code):
 
+```powershell
+py -3.12 -m pip install -r requirements.txt
+```
 
-Starting an existing container:
+### 2. Запуск контейнера PostgreSQL у Docker (опціонально)
 
-If you have already created the container earlier, simply start it via Docker Desktop or run:
+Застосунок налаштовано на роботу з базою даних `instagram_nlp` на зовнішньому порту **5433**.
 
-docker start instagram_postgres
+- **Створення та перший запуск контейнера:**
+  ```powershell
+  docker run --name instagram_postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=instagram_nlp -p 5433:5432 -v instagram_pgdata:/var/lib/postgresql/data -d postgres:16
+  ```
 
+- **Запуск існуючого контейнера:**
+  ```powershell
+  docker start instagram_postgres
+  ```
 
-Note: Running the database is optional. If Docker is not installed or the container is stopped, the app will still work normally in standalone mode and allow you to view tables and export .docx, .pdf, .xlsx, and .csv files.
+*(Примітка: якщо Docker не встановлено або контейнер зупинено, застосунок продовжить повноцінно працювати в оперативній пам'яті через Pandas).*
 
-3. How to Start the App
+---
 
-Navigate to your project folder in the terminal and run the script:
+### 3. Запуск застосунку
 
-py -3.12 simple_app.py
+Ви можете використовувати систему як у **консольному режимі**, так і у вигляді сучасного **веб-дашборду у браузері**:
 
+#### Варіант А: Консольна програма (меню в терміналі)
 
-Interactive Console Menu:
+```powershell
+py -3.12 main.py
+```
 
-1 — Display the comments table in the terminal.
+Головне меню консолі:
+- `1` — Таблиця коментарів
+- `2` — Таблиця профілю
+- `3` — Таблиця публікацій
+- `4` — Структурований вивід (Пост ➔ Коментарі під ним)
+- `5` — Лінгвістичний аналіз та ранжований пошук Okapi BM25
+- `6` — Модуль розіграшів (Giveaway)
+- `7` — Експорт у файл (Excel, Word, PDF, CSV)
+- `8` — Зібрати новий профіль або знайти в БД
+- `9` — Імпортувати коментарі з файлу (.csv, .xlsx, .json)
+- `10` — Запустити веб-дашборд у браузері (Streamlit)
+- `0` — Вихід
 
-2 — Display the profile & bio table.
+#### Варіант Б: Веб-інтерфейс у браузері (Streamlit Dashboard)
 
-3 — Display the posts & captions table.
+```powershell
+py -3.12 -m streamlit run app.py
+```
 
-4 — Export all data to .xlsx / .csv, .docx, or .pdf (with custom folder selection).
-
-5 — Parse data from another Instagram profile URL.
-
-6 — Import comments from an external file (.csv, .xlsx, .json) without logging into Instagram.
-
-7 — Load all previously saved records directly from the PostgreSQL Docker container.
-
-0 — Exit the application.
-
-🇺🇦 Опис українською (Ukrainian Version)
-
-Instaparser — це консольний застосунок на Python для збору, групування та збереження текстових даних з Instagram: описів профілів (біо), текстів публікацій та коментарів. Програма автоматично зберігає зібрані таблиці у СКБД PostgreSQL (через Docker-контейнер) та експортує звіти у формати .docx, .pdf, .xlsx та .csv.
-
-1. Встановлення бібліотек
-
-Для роботи програми потрібен Python 3.12. Встановіть усі необхідні пакети однією командою в терміналі:
-
-py -3.12 -m pip install pandas instaloader sqlalchemy psycopg2-binary openpyxl python-docx docx2pdf
-
-
-2. Запуск бази даних PostgreSQL (Docker)
-
-Програма налаштована на роботу з контейнером PostgreSQL на зовнішньому порту 5433 (база даних instagram_nlp).
-
-Створення та перший запуск контейнера:
-
-docker run --name instagram_postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=instagram_nlp -p 5433:5432 -v instagram_pgdata:/var/lib/postgresql/data -d postgres:16
-
-
-Повторний запуск існуючого контейнера:
-
-docker start instagram_postgres
-
-
-Робота без БД: Якщо запустити програму на іншому комп'ютері без Docker та PostgreSQL, парсинг, перегляд таблиць у консолі та експорт у файли працюватимуть у штатному режимі через оперативну пам'ять (Pandas).
-
-3. Запуск програми
-
-Перейдіть у папку з проєктом у терміналі та виконайте команду:
-
-py -3.12 simple_app.py
+Застосунок відкриється автоматично у вашому браузері за адресою `http://localhost:8501`. В інтерфейсі доступні 4 логічні вкладки:
+1. **Збір даних та База PostgreSQL** — парсинг, імпорт файлів, перегляд таблиць, кнопки завантаження Excel/Word/CSV.
+2. **Лінгвістичний аналіз та BM25** — морфологічні показники, графіки частотності лем і біграм, хмара слів (WordCloud), розумний пошук з балами BM25.
+3. **OSINT-аналітика та Граф зв'язків** — жива інтерактивна павутинка зв'язків із фізикою Vis.js, досьє на користувача, перетин аудиторії.
+4. **Рандомайзер розіграшів (Giveaway)** — фільтри учасників, перевірка @відміток та ключових слів, анімація вибору переможця.

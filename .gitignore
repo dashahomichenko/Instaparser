@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.vscode/
+.idea/
+*.docx
+*.pdf
+*.xlsx
+*.csv
+temp_report.docx

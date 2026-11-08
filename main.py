@@ -128,6 +128,32 @@ def clean_xml_text(val) -> str:
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text_val).strip()
 
 
+def render_progress_bar(current: int, total: int | None = None, prefix: str = "Збір постів", extra: str = "", bar_length: int = 24):
+    """
+    Відображає динамічну графічну шкалу прогресу в одному рядку консолі.
+    Працює акуратно без спаму нових рядків (оновлення через \\r).
+    """
+    if total and total > 0:
+        percent = min(100.0, float(current) / float(total) * 100.0)
+        filled = int(bar_length * current // total)
+        filled = min(bar_length, max(0, filled))
+        bar = "█" * filled + "░" * (bar_length - filled)
+        line = f"\r[{prefix}] [{bar}] {current}/{total} ({percent:4.0f}%) | {extra}"
+    else:
+        spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        spin = spinners[current % len(spinners)]
+        filled = (current % bar_length) + 1
+        bar = ("■" * filled).ljust(bar_length, "·")
+        line = f"\r[{prefix} {spin}] [{bar}] Зібрано: {current} постів | {extra}"
+
+    line = line[:78].ljust(79)
+    try:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def print_clean_table(df: pd.DataFrame, max_col_width: int = 42):
     """
     Красиво та рівно виводить таблицю з рамками в консоль.
@@ -287,13 +313,20 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
         })
 
         collected_total_posts = len(db_posts)
+        consecutive_existing = 0
 
         for post in profile.get_posts():
             sc = str(post.shortcode).strip()
 
             # Якщо цей пост вже є в БД — пропускаємо його, бо він вже збережений!
             if sc in existing_shortcodes:
+                consecutive_existing += 1
+                # Якщо користувач не вказав ліміт і 4 пости поспіль вже є в БД — вся історія вже актуальна
+                if max_posts is None and consecutive_existing >= 4 and len(db_posts) >= 10:
+                    break
                 continue
+
+            consecutive_existing = 0
 
             # Новий пост, якого ще немає в базі
             collected_total_posts += 1
@@ -310,7 +343,23 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                 "comments_count": comm_cnt,
                 "post_url": post_url
             })
-            print(f"  -> [Довантажено новий пост {collected_total_posts}]: [{sc}] (Лайків: {likes}, Коментарів: {comm_cnt})")
+
+            # Відображення динамічної шкали прогресу
+            target_total = max_posts if max_posts is not None else getattr(profile, "mediacount", None)
+            render_progress_bar(
+                current=collected_total_posts,
+                total=target_total,
+                prefix="Збір постів",
+                extra=f"[{sc}] 👍{likes} 💬{comm_cnt}"
+            )
+
+            # Автозбереження кожні 3 пости, щоб жоден пост не загубився при раптовому таймауті
+            if len(new_posts_data) % 3 == 0:
+                database.save_to_postgres(
+                    pd.DataFrame(new_prof_data),
+                    pd.DataFrame(new_posts_data),
+                    pd.DataFrame(new_comm_data)
+                )
 
             # Збір коментарів для нового поста (безпечно, без зупинки всього парсингу)
             try:
@@ -332,6 +381,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                             CURRENT_SESSION["comments_blocked"] = True
                             err_str = str(c_err)
                             if "401" in err_str or "wait a few minutes" in err_str.lower():
+                                sys.stdout.write("\n")
                                 print("  [!] Instagram обмежив автоматичний збір коментарів через веб-запити (захист Meta 401).")
                                 print("      Усі публікації продовжують надійно завантажуватися. Коментарі можна імпортувати через пункт 7.")
                     elif comm_cnt > 0 and not CURRENT_SESSION["auth_attempted"]:
@@ -348,6 +398,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                                 CURRENT_SESSION["comments_blocked"] = True
                                 err_str = str(c_err)
                                 if "401" in err_str or "wait a few minutes" in err_str.lower():
+                                    sys.stdout.write("\n")
                                     print("  [!] Instagram обмежив автоматичний збір коментарів через веб-запити (захист Meta 401).")
                                     print("      Усі публікації продовжують надійно завантажуватися. Коментарі можна імпортувати через пункт 7.")
             except Exception:
@@ -357,8 +408,23 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
             if max_posts is not None and collected_total_posts >= max_posts:
                 break
 
+        # Завершення шкали прогресу новим рядком після завершення циклу
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
     except Exception as e:
-        print(f"[Увага] Instagram повідомив: {e}")
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        err_msg = str(e)
+        if "429" in err_msg or "too many requests" in err_msg.lower():
+            print("\n[Ліміт Instagram] Instagram тимчасово обмежив швидкість запитів (код 429).")
+            print("  Усі зібрані пости вже збережено в базі! Завдяки автосинхронізації ви можете продовжити пізніше.")
+        elif "401" in err_msg or "wait a few minutes" in err_msg.lower():
+            print("\n[Ліміт Instagram] Instagram попросив зробити невелику паузу (захист від масового парсингу).")
+            print("  Усі зібрані пости збережено в базі!")
+        else:
+            print(f"\n[Увага] Instagram повідомив: {e}")
+
         if not db_posts.empty and not new_posts_data:
             print("[БД] Використовуємо всі наявні дані, збережені раніше в базі даних.")
             return db_prof, db_posts, db_comm
@@ -368,9 +434,14 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
     df_new_posts = pd.DataFrame(new_posts_data)
     df_new_comm = pd.DataFrame(new_comm_data)
 
-    if not df_new_posts.empty or not df_new_comm.empty or not df_new_prof.empty:
+    if not df_new_posts.empty or not df_new_comm.empty:
         database.save_to_postgres(df_new_prof, df_new_posts, df_new_comm)
         print(f"[БД] Успішно збережено в PostgreSQL: {len(df_new_posts)} нових постів та {len(df_new_comm)} коментарів.")
+    elif not df_new_prof.empty and db_prof.empty:
+        database.save_to_postgres(df_new_prof, pd.DataFrame(), pd.DataFrame())
+        print(f"[БД] Збережено профіль @{username} у базі даних.")
+    else:
+        print("[БД] Нових постів в Instagram не виявлено (усі наявні вже збережено в базі).")
 
     # 5. Отримуємо фінальну повну картину з бази даних
     final_prof, final_posts, final_comm = database.fetch_profile_from_db(username)
@@ -379,6 +450,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
             final_posts = final_posts.head(max_posts)
             valid_scs = set(final_posts["shortcode"])
             final_comm = final_comm[final_comm["shortcode"].isin(valid_scs)] if not final_comm.empty else pd.DataFrame()
+        print(f"[Готово] Завантажено {len(final_posts)} постів з бази даних PostgreSQL.")
         return final_prof, final_posts, final_comm
 
     # Якщо база недоступна — об'єднуємо таблиці в пам'яті через Pandas

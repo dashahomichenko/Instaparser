@@ -26,6 +26,7 @@ import database
 CURRENT_SESSION = {
     "logged_in": False,
     "auth_attempted": False,
+    "comments_blocked": False,
     "loader": None
 }
 
@@ -86,7 +87,7 @@ def request_instagram_login(L: instaloader.Instaloader) -> bool:
     try:
         L.login(login_user, login_pass)
         CURRENT_SESSION["logged_in"] = True
-        print("[OK] Успішно авторизовано! Тепер коментарі доступні для збору.\n")
+        print("[OK] Успішно авторизовано в сесії! Продовжуємо збір даних.\n")
         return True
     except instaloader.exceptions.TwoFactorAuthRequiredException:
         code = input("Введіть код двофакторної автентифікації (2FA): ").strip()
@@ -101,6 +102,9 @@ def request_instagram_login(L: instaloader.Instaloader) -> bool:
     except Exception as e:
         print(f"[Помилка авторизації]: {e}")
         print("[!] Продовжуємо роботу в анонімному режимі (коментарі будуть обмежені).\n")
+        # Очищуємо пошкоджену сесію, щоб вона не блокувала подальший публічний збір
+        CURRENT_SESSION["loader"] = None
+        CURRENT_SESSION["logged_in"] = False
         return False
 
 
@@ -308,55 +312,54 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
             })
             print(f"  -> [Довантажено новий пост {collected_total_posts}]: [{sc}] (Лайків: {likes}, Коментарів: {comm_cnt})")
 
-            # Збір коментарів для нового поста
-            collected_for_post = 0
+            # Збір коментарів для нового поста (безпечно, без зупинки всього парсингу)
+            try:
+                # 1. Завжди спочатку забираємо доступні публічні прев'ю-коментарі з об'єкта поста
+                fallback_comms = extract_public_comments_fallback(post)
+                new_comm_data.extend(fallback_comms)
 
-            # Спроба зібрати коментарі
-            while True:
-                try:
-                    for comm in post.get_comments():
-                        new_comm_data.append({
-                            "shortcode": sc,
-                            "author": comm.owner.username,
-                            "comment_text": clean_xml_text(comm.text)
-                        })
-                        collected_for_post += 1
-                    break
-                except (instaloader.exceptions.ConnectionException,
-                        instaloader.exceptions.LoginRequiredException,
-                        instaloader.exceptions.QueryReturnedForbiddenException,
-                        instaloader.exceptions.QueryReturnedBadRequestException) as err:
-                    err_str = str(err)
-                    # Якщо Instagram вимагає вхід і ми ще не запитували
-                    if not CURRENT_SESSION["logged_in"] and not CURRENT_SESSION["auth_attempted"]:
+                # 2. Якщо Instagram ще не блокував коментарі і є вхід або запитуємо авторизацію
+                if not CURRENT_SESSION.get("comments_blocked"):
+                    if CURRENT_SESSION["logged_in"]:
+                        try:
+                            for comm in post.get_comments():
+                                new_comm_data.append({
+                                    "shortcode": sc,
+                                    "author": comm.owner.username,
+                                    "comment_text": clean_xml_text(comm.text)
+                                })
+                        except Exception as c_err:
+                            CURRENT_SESSION["comments_blocked"] = True
+                            err_str = str(c_err)
+                            if "401" in err_str or "wait a few minutes" in err_str.lower():
+                                print("  [!] Instagram обмежив автоматичний збір коментарів через веб-запити (захист Meta 401).")
+                                print("      Усі публікації продовжують надійно завантажуватися. Коментарі можна імпортувати через пункт 7.")
+                    elif comm_cnt > 0 and not CURRENT_SESSION["auth_attempted"]:
+                        # Пропонуємо вхід один раз за сесію
                         if request_instagram_login(L):
-                            # Успішно увійшли — повторюємо спробу збору для цього ж поста
-                            continue
+                            try:
+                                for comm in post.get_comments():
+                                    new_comm_data.append({
+                                        "shortcode": sc,
+                                        "author": comm.owner.username,
+                                        "comment_text": clean_xml_text(comm.text)
+                                    })
+                            except Exception as c_err:
+                                CURRENT_SESSION["comments_blocked"] = True
+                                err_str = str(c_err)
+                                if "401" in err_str or "wait a few minutes" in err_str.lower():
+                                    print("  [!] Instagram обмежив автоматичний збір коментарів через веб-запити (захист Meta 401).")
+                                    print("      Усі публікації продовжують надійно завантажуватися. Коментарі можна імпортувати через пункт 7.")
+            except Exception:
+                pass
 
-                    # Якщо Instagram видав 401 або ліміт "Please wait a few minutes"
-                    if "401" in err_str or "wait a few minutes" in err_str.lower():
-                        if not closed_comments_warned:
-                            print("  [!] Instagram увімкнув тимчасовий антиспам-ліміт: 'Please wait a few minutes before you try again.'")
-                            print("      (Програма зберігає доступні прев'ю-коментарі; повну базу можна імпортувати через пункт 7 без очікування).")
-                            closed_comments_warned = True
-
-                    fallback_comms = extract_public_comments_fallback(post)
-                    new_comm_data.extend(fallback_comms)
-                    collected_for_post += len(fallback_comms)
-                    break
-                except Exception:
-                    fallback_comms = extract_public_comments_fallback(post)
-                    new_comm_data.extend(fallback_comms)
-                    collected_for_post += len(fallback_comms)
-                    break
-
-            time.sleep(1.0)
+            time.sleep(0.8)
             if max_posts is not None and collected_total_posts >= max_posts:
                 break
 
     except Exception as e:
         print(f"[Увага] Instagram повідомив: {e}")
-        if not db_posts.empty:
+        if not db_posts.empty and not new_posts_data:
             print("[БД] Використовуємо всі наявні дані, збережені раніше в базі даних.")
             return db_prof, db_posts, db_comm
 

@@ -2,13 +2,12 @@ import os
 import sys
 import re
 import time
-import subprocess
 import pandas as pd
 import instaloader
 from docx import Document
 from docx.shared import Pt, RGBColor
 
-# Забезпечення стабільного виводу українських літер та спецсимволів у термінал Windows
+# Забезпечуємо коректне відображення українських літер у консолі Windows
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -21,7 +20,6 @@ if hasattr(sys.stderr, "reconfigure"):
         pass
 
 import database
-import nlp_engine
 
 
 def get_username(link: str) -> str:
@@ -37,20 +35,20 @@ def get_username(link: str) -> str:
 
 
 def clean_xml_text(val) -> str:
-    """Безпечно перетворює будь-яке значення у чистий текст без некоректних XML-символів."""
+    """Очищує текст від невидимих спецсимволів і безпечно працює з будь-якими типами даних."""
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return ""
     text_val = str(val)
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text_val).strip()
 
 
-def print_clean_table(df: pd.DataFrame, max_col_width: int = 40):
+def print_clean_table(df: pd.DataFrame, max_col_width: int = 42):
     """
-    Виводить красиву вирівняну таблицю з рамками.
-    Гарантовано безпечний для будь-яких типів даних (числа, float, NaN, None, текст).
+    Красиво та рівно виводить таблицю з рамками в консоль.
+    Повністю захищена від помилок TypeError з float/NaN/None.
     """
     if df is None or df.empty:
-        print("\n[Дані відсутні або таблиця порожня]\n")
+        print("\n[Даних поки немає]\n")
         return
 
     cols = [str(c) for c in df.columns]
@@ -71,29 +69,27 @@ def print_clean_table(df: pd.DataFrame, max_col_width: int = 40):
             row_vals.append(cell_str)
         formatted_rows.append(row_vals)
 
-    # Розрахунок оптимальної ширини колонок
     col_widths = [len(c) for c in cols]
     for row in formatted_rows:
         for idx, cell in enumerate(row):
             if len(cell) > col_widths[idx]:
                 col_widths[idx] = len(cell)
 
-    sep_top = "+-" + "-+-".join("-" * w for w in col_widths) + "-+"
+    sep_line = "+-" + "-+-".join("-" * w for w in col_widths) + "-+"
     header_line = "| " + " | ".join(cols[i].ljust(col_widths[i]) for i in range(len(cols))) + " |"
-    sep_mid = "+=" + "=+=".join("=" * w for w in col_widths) + "=+"
-    sep_bot = "+-" + "-+-".join("-" * w for w in col_widths) + "-+"
+    sep_header = "+=" + "=+=".join("=" * w for w in col_widths) + "=+"
 
-    print(sep_top)
+    print(sep_line)
     print(header_line)
-    print(sep_mid)
+    print(sep_header)
     for row in formatted_rows:
         print("| " + " | ".join(row[i].ljust(col_widths[i]) for i in range(len(cols))) + " |")
-    print(sep_bot)
-    print(f"Усього записів: {len(df)}")
+    print(sep_line)
+    print(f"Всього рядків: {len(df)}")
 
 
-def print_post_comment_tree(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
-    """Виводить деревовидну структуру: пост і безпосередньо під ним усі його коментарі."""
+def print_posts_with_comments(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
+    """Виводить кожен пост і одразу під ним список коментарів, які до нього належать."""
     if df_posts is None or df_posts.empty:
         print("\n[Пости відсутні]\n")
         return
@@ -106,16 +102,15 @@ def print_post_comment_tree(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
         sc = str(post_row.get("shortcode", "")).strip()
         likes = post_row.get("likes", 0)
         c_count = post_row.get("comments_count", 0)
-        caption = clean_xml_text(post_row.get("post_caption", "") or "(Без опису)")
+        caption = clean_xml_text(post_row.get("post_caption", "") or "(Без тексту)")
 
-        # Коментарі до цього поста
         post_comments = (
             df_comm[df_comm["shortcode"].astype(str) == sc]
             if df_comm is not None and not df_comm.empty else pd.DataFrame()
         )
 
-        print(f"\n[ПОСТ #{idx}] Код: [{sc}] | Лайків: {likes} | Коментарів за даними Instagram: {c_count}")
-        print(f"  Опис: {caption[:110]}..." if len(caption) > 110 else f"  Опис: {caption}")
+        print(f"\n[ПОСТ #{idx}] Код: [{sc}] | Лайків: {likes} | Коментарів в Instagram: {c_count}")
+        print(f"  Опис: {caption[:120]}..." if len(caption) > 120 else f"  Опис: {caption}")
         print(f"  Зібрано коментарів: {len(post_comments)}")
 
         if post_comments.empty:
@@ -132,7 +127,7 @@ def print_post_comment_tree(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
 
 
 def extract_public_comments_fallback(post) -> list[dict]:
-    """Витягує доступні прев'ю-коментарі з GraphQL-вузла без входу в обліковий запис."""
+    """Витягує доступні коментарі з прев'ю без входу в обліковий запис."""
     extracted = []
     try:
         node = getattr(post, "_node", {})
@@ -157,8 +152,8 @@ def extract_public_comments_fallback(post) -> list[dict]:
 
 def parse_profile(url: str, max_posts=None, max_comments=None):
     """
-    Збирає профіль, публікації та коментарі за допомогою Instaloader.
-    Підтримує безпечний fallback прев'ю-коментарів і одразу зберігає в БД.
+    Збирає профіль, пости та коментарі за допомогою Instaloader.
+    Безпечно зберігає зібране в нормалізовану базу PostgreSQL.
     """
     username = get_username(url)
     L = instaloader.Instaloader(
@@ -170,7 +165,7 @@ def parse_profile(url: str, max_posts=None, max_comments=None):
     )
 
     profiles, posts, comments = [], [], []
-    print(f"\n[Парсинг] Збираємо свіжі дані з Instagram для @{username}...")
+    print(f"\nЗбираємо свіжі дані з Instagram для @{username}...")
 
     try:
         profile = instaloader.Profile.from_username(L.context, username)
@@ -178,12 +173,10 @@ def parse_profile(url: str, max_posts=None, max_comments=None):
         bio = clean_xml_text(profile.biography)
         full_name = clean_xml_text(profile.full_name)
 
-        # Безпечне отримання кількості постів без None у логах
-        raw_mediacount = getattr(profile, "mediacount", None)
+        # Не виводимо None: просто фіксуємо кількість зібраних постів
+        print(f"[OK] Профіль @{profile.username}: підписників — {followers}")
 
-        print(f"[OK] Профіль @{profile.username} знайдено! Підписників: {followers}")
         closed_comments_warned = False
-
         for i, post in enumerate(profile.get_posts()):
             if max_posts is not None and i >= max_posts:
                 break
@@ -201,9 +194,9 @@ def parse_profile(url: str, max_posts=None, max_comments=None):
                 "comments_count": comm_cnt,
                 "post_url": post_url
             })
-            print(f"  -> Оброблено пост {i + 1}: [{post.shortcode}] (Лайків: {likes}, Коментарів: {comm_cnt})")
+            print(f"  -> Оброблено пост {i + 1}: [{post.shortcode}] (Лайків: {likes})")
 
-            # Збір коментарів
+            # Коментарі до поста
             collected_for_post = 0
             try:
                 for j, comm in enumerate(post.get_comments()):
@@ -220,30 +213,28 @@ def parse_profile(url: str, max_posts=None, max_comments=None):
                 comments.extend(fallback_comms)
                 collected_for_post += len(fallback_comms)
                 if not closed_comments_warned and collected_for_post == 0:
-                    print("  [!] Instagram приховує повний список коментарів без входу (доступний імпорт із файлу).")
+                    print("  [!] Instagram приховує повний список коментарів без входу (використовуйте пункт 7 для імпорту з файлу).")
                     closed_comments_warned = True
 
             time.sleep(1.0)
-
-        final_posts_count = raw_mediacount if (raw_mediacount is not None and raw_mediacount > 0) else len(posts)
 
         profiles.append({
             "username": profile.username,
             "full_name": full_name,
             "bio": bio,
             "followers": followers,
-            "posts_count": final_posts_count,
+            "posts_count": len(posts),
             "profile_url": f"https://www.instagram.com/{profile.username}/"
         })
 
     except Exception as e:
-        print(f"[Помилка парсингу Instagram]: {e}")
+        print(f"[Помилка парсингу]: {e}")
 
     df_prof = pd.DataFrame(profiles)
     df_posts = pd.DataFrame(posts)
     df_comm = pd.DataFrame(comments)
 
-    # Збереження в PostgreSQL
+    # Збереження в PostgreSQL без дублювання
     saved, msg = database.save_to_postgres(df_prof, df_posts, df_comm)
     if saved:
         print(f"[БД] {msg}")
@@ -252,12 +243,12 @@ def parse_profile(url: str, max_posts=None, max_comments=None):
 
 
 def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing: pd.DataFrame) -> pd.DataFrame:
-    """Імпортує коментарі з файлу CSV, Excel (.xlsx) або JSON без входу в Instagram."""
+    """Імпортує коментарі з файлу CSV, Excel (.xlsx) або JSON без потреби входити в Instagram."""
     print("\n--- ІМПОРТ КОМЕНТАРІВ ІЗ ФАЙЛУ ---")
     file_path = input("Введіть шлях до файлу (.csv, .xlsx або .json): ").strip().strip('"')
 
     if not os.path.exists(file_path):
-        print("[Помилка] Файл не знайдено за вказаним шляхом.")
+        print("[Помилка] Файл не знайдено.")
         return df_comm_existing
 
     try:
@@ -268,14 +259,13 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
         elif file_path.endswith(".json"):
             raw_df = pd.read_json(file_path)
         else:
-            print("[Помилка] Підтримуються лише формати .csv, .xlsx та .json")
+            print("[Помилка] Підтримуються лише .csv, .xlsx та .json")
             return df_comm_existing
 
         if raw_df.empty:
             print("[Увага] Обраний файл порожній.")
             return df_comm_existing
 
-        # Нормалізація колонок
         col_map = {}
         for col in raw_df.columns:
             c_low = str(col).lower().strip()
@@ -302,7 +292,6 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
         for col in ("shortcode", "author", "comment_text"):
             clean_imported[col] = clean_imported[col].apply(clean_xml_text)
 
-        # Збереження імпортованих коментарів у БД
         database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), clean_imported)
 
         updated_comm = pd.concat([df_comm_existing, clean_imported], ignore_index=True)
@@ -316,7 +305,7 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
 
 
 def load_demo_data():
-    """Тестові дані кав'ярні для миттєвої перевірки функцій без парсингу."""
+    """Тестові дані кав'ярні для швидкої перевірки меню та експорту."""
     df_prof = pd.DataFrame([{
         "username": "coffee_lviv",
         "full_name": "Кав'ярня Львів",
@@ -354,220 +343,122 @@ def load_demo_data():
     return df_prof, df_posts, df_comm
 
 
-def generate_docx_report(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame, docx_path: str = "instagram_report.docx") -> str:
-    """Генерує документ Word (.docx), де коментарі розміщуються безпосередньо під своїм постом."""
-    doc = Document()
-
-    title = doc.add_heading("Звіт зі збору текстових даних з Instagram", level=0)
-    title.runs[0].font.color.rgb = RGBColor(30, 58, 138)
-
-    # Блок 1. Профіль
-    doc.add_heading("1. Дані профілю та опис (Біо)", level=1)
-    if df_prof is None or df_prof.empty:
-        doc.add_paragraph("Дані профілю відсутні.")
-    else:
-        for _, r in df_prof.iterrows():
-            p = doc.add_paragraph()
-            p.add_run("Нікнейм: ").bold = True
-            p.add_run(f"@{r.get('username', '')} ({clean_xml_text(r.get('full_name', ''))})\n")
-            p.add_run("Підписників: ").bold = True
-            p.add_run(f"{r.get('followers', 0)} | ")
-            p.add_run("Кількість публікацій: ").bold = True
-            p.add_run(f"{r.get('posts_count', 0)}\n")
-            p.add_run("Посилання на профіль: ").bold = True
-            p.add_run(f"{r.get('profile_url', '')}\n")
-            p.add_run("Опис профілю (Біо):\n").bold = True
-            p.add_run(clean_xml_text(r.get("bio", "")) or "(Без опису)")
-
-    # Блок 2. Пости та коментарі під ними
-    doc.add_heading("2. Публікації та коментарі під ними", level=1)
-    if df_posts is None or df_posts.empty:
-        doc.add_paragraph("Публікації відсутні.")
-    else:
-        for idx, r in enumerate(df_posts.to_dict("records"), start=1):
-            sc = str(r.get("shortcode", ""))
-            p = doc.add_paragraph()
-            head_run = p.add_run(
-                f"Пост #{idx} [{sc}] — Лайків: {r.get('likes', 0)} | Коментарів: {r.get('comments_count', 0)}\n"
-            )
-            head_run.bold = True
-            head_run.font.size = Pt(11)
-            p.add_run("Посилання: ").bold = True
-            p.add_run(f"{r.get('post_url', '')}\n")
-            p.add_run("Текст допису:\n").bold = True
-            p.add_run(clean_xml_text(r.get("post_caption", "")) or "(Без тексту)")
-
-            # Коментарі під цим постом
-            post_comms = (
-                df_comm[df_comm["shortcode"].astype(str) == sc]
-                if df_comm is not None and not df_comm.empty else pd.DataFrame()
-            )
-            c_head = doc.add_paragraph()
-            c_head.add_run(f"Коментарі під постом [{sc}] ({len(post_comms)} шт.):").bold = True
-
-            if post_comms.empty:
-                doc.add_paragraph("Коментарі відсутні або приховані Instagram.", style="List Bullet")
-            else:
-                for _, c_row in post_comms.iterrows():
-                    item = doc.add_paragraph(style="List Bullet")
-                    item.add_run(f"@{c_row.get('author', 'unknown')}: ").bold = True
-                    item.add_run(clean_xml_text(c_row.get("comment_text", "")))
-
-    doc.save(docx_path)
-    return os.path.abspath(docx_path)
-
-
-def generate_excel_report(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame, excel_path: str = "instagram_data.xlsx") -> str:
-    """Генерує файл Excel (.xlsx з 3 аркушами) з автоматичною шириною колонок."""
-    with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
-        (df_prof if df_prof is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Профіль")
-        (df_posts if df_posts is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Пости")
-        (df_comm if df_comm is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Коментарі")
-
-        for sheet_name in writer.sheets:
-            worksheet = writer.sheets[sheet_name]
-            for col in worksheet.columns:
-                max_len = max((len(str(cell.value or "")) for cell in col), default=12)
-                col_letter = col[0].column_letter
-                worksheet.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 70)
-    return os.path.abspath(excel_path)
-
-
 def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame):
     """
-    Інтерактивний консольний експорт у 4 формати:
-    1 - Excel (.xlsx з 3 аркушами) та CSV
-    2 - Документ Word (.docx) — коментарі розміщуються під кожним постом
-    3 - Документ PDF (.pdf)
+    Експорт у Excel (.xlsx з 3 аркушами), CSV, Word (.docx) або PDF (.pdf),
+    де коментарі йдуть безпосередньо під своїм постом.
     """
     print("\n--- ОБЕРІТЬ ФОРМАТ ЕКСПОРТУ ---")
-    print("1 - Таблиця Excel (.xlsx) та 3 файли CSV")
+    print("1 - Таблиця Excel (.xlsx) та CSV")
     print("2 - Документ Word (.docx) з коментарями під кожним постом")
     print("3 - Документ PDF (.pdf)")
     fmt = input("Ваш вибір (1, 2 або 3): ").strip()
 
-    folder = input("Введіть шлях до теки для збереження (Enter = поточна тека): ").strip().strip('"')
+    folder = input("Введіть шлях до теки (Enter = поточна тека): ").strip().strip('"')
     if not folder:
         folder = "."
     os.makedirs(folder, exist_ok=True)
 
     if fmt == "1":
         excel_path = os.path.join(folder, "instagram_data.xlsx")
-        generate_excel_report(df_prof, df_posts, df_comm, excel_path)
+        with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
+            (df_prof if df_prof is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Профіль")
+            (df_posts if df_posts is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Пости")
+            (df_comm if df_comm is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Коментарі")
+
+            for sheet_name in writer.sheets:
+                worksheet = writer.sheets[sheet_name]
+                for col in worksheet.columns:
+                    max_len = max((len(str(cell.value or "")) for cell in col), default=12)
+                    col_letter = col[0].column_letter
+                    worksheet.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 70)
 
         (df_prof if df_prof is not None else pd.DataFrame()).to_csv(os.path.join(folder, "profiles.csv"), index=False, encoding="utf-8-sig")
         (df_posts if df_posts is not None else pd.DataFrame()).to_csv(os.path.join(folder, "posts.csv"), index=False, encoding="utf-8-sig")
         (df_comm if df_comm is not None else pd.DataFrame()).to_csv(os.path.join(folder, "comments.csv"), index=False, encoding="utf-8-sig")
-        print(f"[OK] Успішно експортовано Excel та CSV у: {os.path.abspath(folder)}")
+        print(f"[OK] Таблиці збережено у теку: {os.path.abspath(folder)}")
 
     elif fmt in ("2", "3"):
         docx_path = os.path.join(folder, "instagram_report.docx")
-        generate_docx_report(df_prof, df_posts, df_comm, docx_path)
+        doc = Document()
+
+        title = doc.add_heading("Звіт зі збору текстових даних з Instagram", level=0)
+        title.runs[0].font.color.rgb = RGBColor(30, 58, 138)
+
+        # 1. Дані профілю
+        doc.add_heading("1. Дані профілю та опис (Біо)", level=1)
+        if df_prof is None or df_prof.empty:
+            doc.add_paragraph("Дані профілю відсутні.")
+        else:
+            for _, r in df_prof.iterrows():
+                p = doc.add_paragraph()
+                p.add_run("Нікнейм: ").bold = True
+                p.add_run(f"@{r.get('username', '')} ({clean_xml_text(r.get('full_name', ''))})\n")
+                p.add_run("Підписників: ").bold = True
+                p.add_run(f"{r.get('followers', 0)} | ")
+                p.add_run("Усього постів у профілі: ").bold = True
+                p.add_run(f"{r.get('posts_count', 0)}\n")
+                p.add_run("Посилання: ").bold = True
+                p.add_run(f"{r.get('profile_url', '')}\n")
+                p.add_run("Опис профілю (Біо):\n").bold = True
+                p.add_run(clean_xml_text(r.get("bio", "")) or "(Без опису)")
+
+        # 2. Пости та коментарі під ними
+        doc.add_heading("2. Публікації та коментарі під ними", level=1)
+        if df_posts is None or df_posts.empty:
+            doc.add_paragraph("Публікації відсутні.")
+        else:
+            for idx, r in enumerate(df_posts.to_dict("records"), start=1):
+                sc = str(r.get("shortcode", ""))
+                p = doc.add_paragraph()
+                head_run = p.add_run(
+                    f"Пост #{idx} [{sc}] — Лайків: {r.get('likes', 0)} | Коментарів у пості: {r.get('comments_count', 0)}\n"
+                )
+                head_run.bold = True
+                head_run.font.size = Pt(11)
+                p.add_run("Посилання: ").bold = True
+                p.add_run(f"{r.get('post_url', '')}\n")
+                p.add_run("Текст допису:\n").bold = True
+                p.add_run(clean_xml_text(r.get("post_caption", "")) or "(Без тексту)")
+
+                post_comms = (
+                    df_comm[df_comm["shortcode"].astype(str) == sc]
+                    if df_comm is not None and not df_comm.empty else pd.DataFrame()
+                )
+                c_head = doc.add_paragraph()
+                c_head.add_run(f"Коментарі до поста [{sc}] ({len(post_comms)} шт.):").bold = True
+
+                if post_comms.empty:
+                    doc.add_paragraph("Коментарі відсутні або приховані.", style="List Bullet")
+                else:
+                    for _, c_row in post_comms.iterrows():
+                        item = doc.add_paragraph(style="List Bullet")
+                        item.add_run(f"@{c_row.get('author', 'unknown')}: ").bold = True
+                        item.add_run(clean_xml_text(c_row.get("comment_text", "")))
+
+        doc.save(docx_path)
 
         if fmt == "2":
-            print(f"[OK] Документ Word успішно створено: {os.path.abspath(docx_path)}")
+            print(f"[OK] Word-файл збережено: {os.path.abspath(docx_path)}")
         else:
             pdf_path = os.path.join(folder, "instagram_report.pdf")
             try:
                 from docx2pdf import convert
                 convert(docx_path, pdf_path)
-                print(f"[OK] Документ PDF успішно створено: {os.path.abspath(pdf_path)}")
+                print(f"[OK] PDF-файл збережено: {os.path.abspath(pdf_path)}")
             except Exception as e:
-                print(f"[Увага] Не вдалося автоматично конвертувати у PDF ({e}). Документ Word збережено: {os.path.abspath(docx_path)}")
-
-
-def run_linguistic_analysis(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
-    """Консольний модуль лінгвістичного аналізу та пошуку Okapi BM25."""
-    print("\n" + "=" * 55)
-    print("      ЛІНГВІСТИЧНИЙ АНАЛІЗ ТА ПОШУК OKAPI BM25")
-    print("=" * 55)
-
-    all_texts = []
-    if df_comm is not None and not df_comm.empty:
-        all_texts.extend(df_comm["comment_text"].dropna().tolist())
-    if df_posts is not None and not df_posts.empty:
-        all_texts.extend(df_posts["post_caption"].dropna().tolist())
-
-    if not all_texts:
-        print("[Увага] Немає текстів для аналізу. Спочатку збережіть або завантажте дані.")
-        return
-
-    # 1. Частотний аналіз
-    top_words = nlp_engine.get_word_frequencies(all_texts, top_n=15)
-    print("\n--- Топ-15 найчастіших лем (базових слів української мови) ---")
-    for rank, (word, count) in enumerate(top_words, start=1):
-        print(f" {rank:2d}. {word.ljust(18)} : {count} разів")
-
-    top_bigrams = nlp_engine.get_bigram_frequencies(all_texts, top_n=8)
-    if top_bigrams:
-        print("\n--- Топ найчастіших словосполучень (біграм) ---")
-        for rank, (bi, count) in enumerate(top_bigrams, start=1):
-            print(f" {rank:2d}. {bi.ljust(25)} : {count} разів")
-
-    # 2. Пошук Okapi BM25
-    print("\n--- Інтелектуальний пошук за алгоритмом Okapi BM25 ---")
-    query = input("Введіть пошуковий запит (наприклад, 'ціна доставка' або Enter для виходу): ").strip()
-    if query:
-        searcher = nlp_engine.InstagramBM25Search(df_comm if not df_comm.empty else df_posts)
-        results = searcher.search(query, top_k=10)
-        if results.empty:
-            print(f"[Пошук] За запитом '{query}' релевантних коментарів не знайдено.")
-        else:
-            print(f"\nЗнайдено релевантних результатів: {len(results)}")
-            disp_cols = [c for c in ["shortcode", "author", "comment_text", "bm25_score"] if c in results.columns]
-            print_clean_table(results[disp_cols])
-
-
-def run_giveaway_console(df_comm: pd.DataFrame):
-    """Консольний модуль розіграшу (Giveaway)."""
-    print("\n" + "=" * 55)
-    print("           МОДУЛЬ РОЗІГРАШУ (GIVEAWAY)")
-    print("=" * 55)
-
-    if df_comm is None or df_comm.empty:
-        print("[Увага] Список коментарів порожній. Немає з кого обирати переможця.")
-        return
-
-    uniq_input = input("Враховувати лише унікальних користувачів? (1 юзер = 1 шанс) [Т/н, Enter = Т]: ").strip().lower()
-    unique_users = uniq_input != "н"
-
-    min_tag_str = input("Мінімальна кількість відмічених друзів @user (Enter = 0): ").strip()
-    min_mentions = int(min_tag_str) if min_tag_str.isdigit() else 0
-
-    req_kw = input("Обов'язкове слово чи фраза (наприклад, 'беру участь', або Enter = без фільтра): ").strip()
-
-    filtered = nlp_engine.filter_giveaway_participants(
-        df_comm,
-        unique_users=unique_users,
-        min_mentions=min_mentions,
-        required_keyword=req_kw
-    )
-
-    print(f"\n[Критерії фільтрації застосовано] Допущено до розіграшу: {len(filtered)} учасників.")
-    if filtered.empty:
-        print("[Увага] Жоден коментар не відповідає заданим умовам.")
-        return
-
-    input("\nНатисніть Enter, щоб провести рандомний розіграш і визначити переможця! ")
-    winner = nlp_engine.pick_giveaway_winner(filtered)
-
-    print("\n🎉🎉🎉 ПЕРЕМОЖЕЦЬ РОЗІГРАШУ 🎉🎉🎉")
-    print(f"  Нікнейм автора: @{winner['author']}")
-    print(f"  Коментар:      \"{winner['comment_text']}\"")
-    print(f"  Код поста:     [{winner['shortcode']}]")
-    print(f"  Згадано друзів: {winner['mentions_count']}")
-    print(f"  (Обрано випадково з-поміж {winner['total_eligible_participants']} допущених учасників)\n")
+                print(f"[Увага] Не вдалося конвертувати у PDF ({e}). Збережено Word: {os.path.abspath(docx_path)}")
 
 
 def ask_and_get_profile():
-    """Перевіряє наявність профілю в PostgreSQL. Якщо є — пропонує взяти з БД або провести свіжий парсинг."""
+    """Перевіряє наявність профілю в БД. Якщо є — пропонує взяти звідти або парсити наново."""
     url = input("Введіть посилання або нікнейм профілю Instagram: ").strip()
     username = get_username(url)
 
     db_prof, db_posts, db_comm = database.fetch_profile_from_db(username)
     if db_prof is not None and not db_prof.empty:
-        print(f"\n[БД] Профіль @{username} вже є в базі даних PostgreSQL! (Постів: {len(db_posts)}, Коментарів: {len(db_comm)})")
-        act = input("Натисніть Enter, щоб миттєво підвантажити дані з БД, або введіть '1' для свіжого парсингу з Instagram: ").strip()
+        print(f"\n[БД] Профіль @{username} знайдено в PostgreSQL! (Постів: {len(db_posts)}, Коментарів: {len(db_comm)})")
+        act = input("Натисніть Enter, щоб миттєво взяти з БД, або введіть '1' для свіжого парсингу: ").strip()
         if act != "1":
             return db_prof, db_posts, db_comm
 
@@ -576,45 +467,23 @@ def ask_and_get_profile():
     return parse_profile(url, max_posts=max_posts)
 
 
-def start_streamlit_app():
-    """Запускає веб-інтерфейс Streamlit (app.py) у фоновому процесі та відкриває браузер."""
-    print("\n[Веб-інтерфейс] Запускаємо веб-дашборд Streamlit...")
-    try:
-        app_path = os.path.join(os.path.dirname(__file__), "app.py")
-        subprocess.Popen(["py", "-3.12", "-m", "streamlit", "run", app_path])
-        print("[OK] Сервер Streamlit запущено! Застосунок відкривається у вашому браузері.")
-    except Exception as e:
-        print(f"[Помилка запуску Streamlit]: {e}\nВи можете запустити його вручну: py -3.12 -m streamlit run app.py")
-
-
 def main():
-    print("=" * 60)
-    print("       INSTAPARSER: КУРСОВИЙ ПРОЄКТ (PostgreSQL + NLP)")
-    print("  «Лінгвістичний аналіз текстів, отриманих з Instagram»")
-    print("=" * 60)
-
-    # Перевірка статусу PostgreSQL
+    print("=== КОНСОЛЬНИЙ ПАРСЕР INSTAGRAM ===")
+    
+    # Інформуємо про стан підключення до Docker
     db_stats = database.get_db_stats()
     if db_stats["connected"]:
-        print(f"[БД Статус] PostgreSQL активний! (Профілів: {db_stats['profiles']}, Постів: {db_stats['posts']}, Коментарів: {db_stats['comments']})")
+        print(f"[БД] PostgreSQL у Docker підключено (порт 5433). Збережено: {db_stats['profiles']} проф., {db_stats['posts']} постів.")
     else:
-        print("[БД Статус] Контейнер Docker не підключено — працюємо в автономному режимі пам'яті (Pandas).")
+        print("[БД] Docker офлайн — дані зберігаються в оперативній пам'яті (Pandas).")
 
     print("\nЯк завантажити початкові дані?")
-    print("1 - Ввести посилання на профіль Instagram (або взяти з БД)")
-    print("2 - Завантажити готові тестові дані (кав'ярня, без очікування)")
-    print("3 - Підвантажити всі збережені раніше записи з PostgreSQL")
-    start_choice = input("Ваш вибір (1, 2 або 3): ").strip()
+    print("1 - Ввести посилання на профіль Instagram (або завантажити з БД)")
+    print("2 - Завантажити готові тестові дані (без очікування)")
+    start_choice = input("Ваш вибір (1 або 2): ").strip()
 
     if start_choice == "1":
         df_prof, df_posts, df_comm = ask_and_get_profile()
-    elif start_choice == "3":
-        df_prof, df_posts, df_comm = database.load_all_from_postgres()
-        if df_prof.empty and df_posts.empty:
-            print("[Увага] База даних порожня або не підключена. Завантажуємо тестові дані.")
-            df_prof, df_posts, df_comm = load_demo_data()
-        else:
-            print(f"[OK] Завантажено з БД: Профілів ({len(df_prof)}), Постів ({len(df_posts)}), Коментарів ({len(df_comm)})")
     else:
         df_prof, df_posts, df_comm = load_demo_data()
 
@@ -623,22 +492,18 @@ def main():
         posts_len = len(df_posts) if df_posts is not None else 0
         comm_len = len(df_comm) if df_comm is not None else 0
 
-        print("\n======================= ГОЛОВНЕ МЕНЮ =======================")
-        print(f"Поточний стан: Профілів ({p_len}), Публікацій ({posts_len}), Коментарів ({comm_len})")
-        print(" 1 - Таблиця коментарів")
-        print(" 2 - Таблиця профілю")
-        print(" 3 - Таблиця публікацій (постів)")
-        print(" 4 - Структурований вивід (Пост -> Коментарі під ним)")
-        print(" 5 - Лінгвістичний аналіз та ранжований пошук Okapi BM25")
-        print(" 6 - Модуль розіграшів (Giveaway)")
-        print(" 7 - Експорт у файл (Excel, Word, PDF, CSV)")
-        print(" 8 - Зібрати новий профіль або знайти в БД")
-        print(" 9 - Імпортувати коментарі з файлу (.csv, .xlsx, .json)")
-        print("10 - Запустити веб-дашборд у браузері (Streamlit)")
-        print(" 0 - Вихід")
-        print("============================================================")
+        print("\n================ ГОЛОВНЕ МЕНЮ ================")
+        print(f"У пам'яті: Профілів ({p_len}), Постів ({posts_len}), Коментарів ({comm_len})")
+        print("1 - Вивести таблицю з коментарями")
+        print("2 - Вивести таблицю з даними профілю та описом (біо)")
+        print("3 - Вивести таблицю з постами та описами постів")
+        print("4 - Вивести пости разом із їхніми коментарями")
+        print("5 - Експорт у файл (вибір формату та теки)")
+        print("6 - Зібрати або дістати з БД інший профіль")
+        print("7 - Імпортувати коментарі з файлу (CSV / Excel / JSON) без входу в акаунт")
+        print("0 - Вихід")
 
-        choice = input("Оберіть дію (0-10): ").strip()
+        choice = input("Оберіть дію (0-7): ").strip()
 
         if choice == "1":
             print("\n--- ТАБЛИЦЯ КОМЕНТАРІВ ---")
@@ -647,31 +512,21 @@ def main():
             print("\n--- ТАБЛИЦЯ ДАНИХ ПРОФІЛЮ ---")
             print_clean_table(df_prof)
         elif choice == "3":
-            print("\n--- ТАБЛИЦЯ ПУБЛІКАЦІЙ ---")
+            print("\n--- ТАБЛИЦЯ ПОСТІВ ---")
             print_clean_table(df_posts)
         elif choice == "4":
-            print_post_comment_tree(df_posts, df_comm)
+            print_posts_with_comments(df_posts, df_comm)
         elif choice == "5":
-            run_linguistic_analysis(df_posts, df_comm)
-        elif choice == "6":
-            run_giveaway_console(df_comm)
-        elif choice == "7":
             export_data(df_prof, df_posts, df_comm)
-        elif choice == "8":
-            new_prof, new_posts, new_comm = ask_and_get_profile()
-            if not new_prof.empty:
-                df_prof = new_prof
-                df_posts = new_posts
-                df_comm = new_comm
-        elif choice == "9":
+        elif choice == "6":
+            df_prof, df_posts, df_comm = ask_and_get_profile()
+        elif choice == "7":
             df_comm = import_comments_from_file(df_comm, df_posts)
-        elif choice == "10":
-            start_streamlit_app()
         elif choice == "0":
-            print("\nРоботу завершено. Дякуємо за використання!")
+            print("\nРоботу завершено.")
             break
         else:
-            print("[Помилка] Невірний номер команди, спробуйте ще раз.")
+            print("Невірний вибір, спробуйте ще раз.")
 
 
 if __name__ == "__main__":

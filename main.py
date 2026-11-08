@@ -4,6 +4,7 @@ import re
 import json
 import time
 import getpass
+from datetime import datetime
 import pandas as pd
 import instaloader
 from docx import Document
@@ -577,58 +578,169 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
 
     try:
         L = get_instaloader_instance()
-        profile = instaloader.Profile.from_username(L.context, username)
-        followers = profile.followers or 0
-        bio = clean_xml_text(profile.biography)
-        full_name = clean_xml_text(profile.full_name)
-        total_media = getattr(profile, "mediacount", None) or (len(existing_posts_map) + 1)
 
-        new_prof_data.append({
-            "username": profile.username,
-            "full_name": full_name,
-            "bio": bio,
-            "followers": followers,
-            "posts_count": total_media,
-            "profile_url": f"https://www.instagram.com/{profile.username}/"
-        })
+        # 1. Пріоритет: Мобільний REST API Instagram (працює за наявності cookies / сесії)
+        # Повністю виключає заблокований веб-ендпоінт GraphQL, рятуючи від помилок HTML-редиректу (Expecting value)
+        mobile_synced = False
+        if CURRENT_SESSION.get("logged_in") or L.context.is_logged_in:
+            try:
+                u_res = L.context.get_iphone_json(f"api/v1/users/{username}/usernameinfo/", {})
+                if u_res.get("status") == "ok":
+                    u_data = u_res.get("user", {})
+                    user_pk = u_data.get("pk")
+                    full_name = clean_xml_text(u_data.get("full_name", ""))
+                    bio = clean_xml_text(u_data.get("biography", ""))
+                    followers = int(u_data.get("follower_count", 0) or 0)
+                    total_media = int(u_data.get("media_count", 0) or (len(existing_posts_map) + 1))
 
-        target_total = max_posts if max_posts is not None else total_media
+                    new_prof_data.append({
+                        "username": username,
+                        "full_name": full_name,
+                        "bio": bio,
+                        "followers": followers,
+                        "posts_count": total_media,
+                        "profile_url": f"https://www.instagram.com/{username}/"
+                    })
 
-        for post in profile.get_posts():
-            sc = str(post.shortcode).strip()
-            likes = post.likes if post.likes is not None else 0
-            comm_cnt = post.comments if post.comments is not None else 0
-            caption = clean_xml_text(post.caption or "")
-            post_url = f"https://www.instagram.com/p/{sc}/"
-            post_date = getattr(post, "date_utc", None)
+                    target_total = max_posts if max_posts is not None else total_media
+                    max_id = None
 
-            processed_count += 1
-            is_new = sc not in existing_posts_map
+                    while True:
+                        feed_params = {"max_id": max_id} if max_id else {}
+                        feed = L.context.get_iphone_json(f"api/v1/feed/user/{user_pk}/", feed_params)
+                        items = feed.get("items", [])
+                        if not items:
+                            break
 
-            if is_new:
-                new_posts_count += 1
-                consecutive_unchanged = 0
-                status_label = "Новий"
-                posts_to_upsert.append({
-                    "username": profile.username,
-                    "shortcode": sc,
-                    "post_caption": caption,
-                    "likes": likes,
-                    "comments_count": comm_cnt,
-                    "post_url": post_url,
-                    "post_date": post_date
-                })
-            else:
-                old_meta = existing_posts_map[sc]
-                has_changed = (
-                    old_meta["likes"] != likes or
-                    old_meta["comments_count"] != comm_cnt or
-                    old_meta["post_caption"] != caption
-                )
-                if has_changed:
-                    updated_posts_count += 1
+                        for it in items:
+                            sc = str(it.get("code", "")).strip()
+                            if not sc:
+                                continue
+
+                            likes = int(it.get("like_count", 0) or 0)
+                            comm_cnt = int(it.get("comment_count", 0) or 0)
+                            cap_dict = it.get("caption") or {}
+                            caption = clean_xml_text(cap_dict.get("text", "") if isinstance(cap_dict, dict) else "")
+                            post_url = f"https://www.instagram.com/p/{sc}/"
+                            taken_at = it.get("taken_at")
+                            post_date = datetime.fromtimestamp(taken_at) if taken_at else None
+
+                            processed_count += 1
+                            is_new = sc not in existing_posts_map
+
+                            if is_new:
+                                new_posts_count += 1
+                                consecutive_unchanged = 0
+                                status_label = "Новий"
+                                posts_to_upsert.append({
+                                    "username": username,
+                                    "shortcode": sc,
+                                    "post_caption": caption,
+                                    "likes": likes,
+                                    "comments_count": comm_cnt,
+                                    "post_url": post_url,
+                                    "post_date": post_date
+                                })
+                            else:
+                                old_meta = existing_posts_map[sc]
+                                has_changed = (
+                                    old_meta["likes"] != likes or
+                                    old_meta["comments_count"] != comm_cnt or
+                                    old_meta["post_caption"] != caption
+                                )
+                                if has_changed:
+                                    updated_posts_count += 1
+                                    consecutive_unchanged = 0
+                                    status_label = "Оновлено"
+                                    posts_to_upsert.append({
+                                        "username": username,
+                                        "shortcode": sc,
+                                        "post_caption": caption,
+                                        "likes": likes,
+                                        "comments_count": comm_cnt,
+                                        "post_url": post_url,
+                                        "post_date": post_date
+                                    })
+                                else:
+                                    unchanged_posts_count += 1
+                                    consecutive_unchanged += 1
+                                    status_label = "Актуальний"
+
+                            render_progress_bar(
+                                current=processed_count,
+                                total=target_total,
+                                prefix="Синхронізація",
+                                extra=f"[{sc}] {status_label} 👍{likes} 💬{comm_cnt}"
+                            )
+
+                            if len(posts_to_upsert) >= 5:
+                                database.save_to_postgres(
+                                    pd.DataFrame(new_prof_data),
+                                    pd.DataFrame(posts_to_upsert),
+                                    pd.DataFrame(new_comm_data)
+                                )
+
+                            # Автоматичний збір коментарів для кожного поста
+                            if comm_cnt > 0:
+                                comms = fetch_comments_by_shortcode(sc, L, max_comments=50)
+                                if comms:
+                                    new_comm_data.extend(comms)
+
+                            time.sleep(0.3)
+
+                            if max_posts is not None and processed_count >= max_posts:
+                                break
+
+                            if max_posts is None and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
+                                break
+
+                        if max_posts is not None and processed_count >= max_posts:
+                            break
+                        if max_posts is None and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
+                            break
+
+                        max_id = feed.get("next_max_id")
+                        if not max_id:
+                            break
+
+                    mobile_synced = True
+            except Exception:
+                mobile_synced = False
+
+        # 2. Якщо мобільний API не був використаний (анонімний режим без cookies) — резервний Instaloader Profile
+        if not mobile_synced:
+            profile = instaloader.Profile.from_username(L.context, username)
+            followers = profile.followers or 0
+            bio = clean_xml_text(profile.biography)
+            full_name = clean_xml_text(profile.full_name)
+            total_media = getattr(profile, "mediacount", None) or (len(existing_posts_map) + 1)
+
+            new_prof_data.append({
+                "username": profile.username,
+                "full_name": full_name,
+                "bio": bio,
+                "followers": followers,
+                "posts_count": total_media,
+                "profile_url": f"https://www.instagram.com/{profile.username}/"
+            })
+
+            target_total = max_posts if max_posts is not None else total_media
+
+            for post in profile.get_posts():
+                sc = str(post.shortcode).strip()
+                likes = post.likes if post.likes is not None else 0
+                comm_cnt = post.comments if post.comments is not None else 0
+                caption = clean_xml_text(post.caption or "")
+                post_url = f"https://www.instagram.com/p/{sc}/"
+                post_date = getattr(post, "date_utc", None)
+
+                processed_count += 1
+                is_new = sc not in existing_posts_map
+
+                if is_new:
+                    new_posts_count += 1
                     consecutive_unchanged = 0
-                    status_label = "Оновлено"
+                    status_label = "Новий"
                     posts_to_upsert.append({
                         "username": profile.username,
                         "shortcode": sc,
@@ -639,48 +751,55 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                         "post_date": post_date
                     })
                 else:
-                    unchanged_posts_count += 1
-                    consecutive_unchanged += 1
-                    status_label = "Актуальний"
+                    old_meta = existing_posts_map[sc]
+                    has_changed = (
+                        old_meta["likes"] != likes or
+                        old_meta["comments_count"] != comm_cnt or
+                        old_meta["post_caption"] != caption
+                    )
+                    if has_changed:
+                        updated_posts_count += 1
+                        consecutive_unchanged = 0
+                        status_label = "Оновлено"
+                        posts_to_upsert.append({
+                            "username": profile.username,
+                            "shortcode": sc,
+                            "post_caption": caption,
+                            "likes": likes,
+                            "comments_count": comm_cnt,
+                            "post_url": post_url,
+                            "post_date": post_date
+                        })
+                    else:
+                        unchanged_posts_count += 1
+                        consecutive_unchanged += 1
+                        status_label = "Актуальний"
 
-            # Відображення динамічної шкали прогресу
-            render_progress_bar(
-                current=processed_count,
-                total=target_total,
-                prefix="Синхронізація",
-                extra=f"[{sc}] {status_label} 👍{likes} 💬{comm_cnt}"
-            )
-
-            # Автозбереження кожні 5 записів
-            if len(posts_to_upsert) >= 5:
-                database.save_to_postgres(
-                    pd.DataFrame(new_prof_data),
-                    pd.DataFrame(posts_to_upsert),
-                    pd.DataFrame(new_comm_data)
+                render_progress_bar(
+                    current=processed_count,
+                    total=target_total,
+                    prefix="Синхронізація",
+                    extra=f"[{sc}] {status_label} 👍{likes} 💬{comm_cnt}"
                 )
 
-            # Збір коментарів: якщо є сесія / cookies — збираємо коментарі через безпечний API
-            try:
-                if (CURRENT_SESSION.get("logged_in") or L.context.is_logged_in) and comm_cnt > 0:
-                    comms = fetch_post_comments(post, L, max_comments=50)
-                    if comms:
-                        new_comm_data.extend(comms)
-                else:
-                    fallback_comms = extract_public_comments_fallback(post)
-                    if fallback_comms:
-                        new_comm_data.extend(fallback_comms)
-            except Exception:
-                pass
+                if len(posts_to_upsert) >= 5:
+                    database.save_to_postgres(
+                        pd.DataFrame(new_prof_data),
+                        pd.DataFrame(posts_to_upsert),
+                        pd.DataFrame(new_comm_data)
+                    )
 
-            time.sleep(0.7)
+                fallback_comms = extract_public_comments_fallback(post)
+                if fallback_comms:
+                    new_comm_data.extend(fallback_comms)
 
-            # Умова завершення, якщо досягнуто вказану користувачем кількість постів
-            if max_posts is not None and processed_count >= max_posts:
-                break
+                time.sleep(0.7)
 
-            # Розумне завершення для повного збору: якщо 10 постів підряд без змін, старий архів вже зафіксований
-            if max_posts is None and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
-                break
+                if max_posts is not None and processed_count >= max_posts:
+                    break
+
+                if max_posts is None and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
+                    break
 
         # Завершення шкали прогресу
         sys.stdout.write("\n")

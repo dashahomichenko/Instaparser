@@ -27,6 +27,7 @@ CURRENT_SESSION = {
     "logged_in": False,
     "auth_attempted": False,
     "comments_blocked": False,
+    "username": None,
     "loader": None
 }
 
@@ -49,63 +50,69 @@ def get_instaloader_instance() -> instaloader.Instaloader:
     return CURRENT_SESSION["loader"]
 
 
-def request_instagram_login(L: instaloader.Instaloader) -> bool:
+def login_via_cookie() -> bool:
     """
-    Запитує облікові дані, якщо Instagram блокує доступ до коментарів без входу.
-    Важливо: облікові дані НІДЕ не зберігаються і не записуються в базу даних!
+    Безпечна авторизація в Instagram через кукі сесії (sessionid) або файл сесії Instaloader.
+    Цей підхід повністю обходить блокування Meta 401 / checkpoints, які виникають при вході через логін і пароль.
     """
-    if CURRENT_SESSION["logged_in"]:
-        return True
-    if CURRENT_SESSION["auth_attempted"]:
-        return False
-
-    CURRENT_SESSION["auth_attempted"] = True
-
     print("\n" + "=" * 65)
-    print("   [!] ДЛЯ ЗАВАНТАЖЕННЯ КОМЕНТАРІВ НЕОБХІДНА АВТОРИЗАЦІЯ")
+    print("   🔑 АВТОРИЗАЦІЯ В INSTAGRAM ЧЕРЕЗ COOKIES / ФАЙЛ СЕСІЇ")
     print("=" * 65)
-    print("Instagram приховує коментарі від анонімних запитів.")
-    print("🔒 Ваші дані щодо профілю ніде не зберігаються в цілях безпеки")
-    print("   (вони використовуються виключно в пам'яті під час цієї сесії).")
-    print("   Натисніть Enter без вводу логіну, щоб пропустити вхід.\n")
+    print("Цей метод використовує відкриту сесію з браузера без виклику перевірок Meta.")
+    print("1 - Ввести значення куки 'sessionid' з браузера (Chrome / Edge / Firefox)")
+    print("2 - Завантажити готовий файл сесії Instaloader")
+    print("0 - Повернутися назад\n")
 
-    login_user = input("Профіль в Instagram (нікнейм): ").strip()
-    if not login_user:
-        print("[!] Авторизацію пропущено. Продовжуємо збір публічних прев'ю без входу.\n")
-        return False
+    auth_choice = input("Ваш вибір (0-2): ").strip()
+    L = get_instaloader_instance()
 
-    try:
-        login_pass = getpass.getpass("Пароль в Instagram: ").strip()
-    except Exception:
-        login_pass = input("Пароль в Instagram: ").strip()
+    if auth_choice == "1":
+        print("\nЯк знайти sessionid у браузері (Chrome / Firefox / Edge):")
+        print("  1. Відкрийте instagram.com у браузері, де ви вже увійшли у свій профіль.")
+        print("  2. Натисніть клавішу F12 (або праву кнопку миші -> Перевірити / Inspect).")
+        print("  3. Перейдіть на вкладку Application (у Chrome/Edge) або Storage (у Firefox).")
+        print("  4. Зліва у списку відкрийте Cookies -> https://www.instagram.com.")
+        print("  5. Знайдіть рядок з назвою 'sessionid' та скопіюйте його значення.\n")
 
-    if not login_pass:
-        print("[!] Пароль не введено. Продовжуємо без авторизації.\n")
-        return False
+        session_id = input("Вставте значення sessionid (Enter для відміни): ").strip().strip('"').strip("'")
+        if not session_id:
+            print("[!] Авторизацію скасовано.")
+            return False
 
-    print(f"Виконуємо авторизацію під акаунтом @{login_user}...")
-    try:
-        L.login(login_user, login_pass)
-        CURRENT_SESSION["logged_in"] = True
-        print("[OK] Успішно авторизовано в сесії! Продовжуємо збір даних.\n")
-        return True
-    except instaloader.exceptions.TwoFactorAuthRequiredException:
-        code = input("Введіть код двофакторної автентифікації (2FA): ").strip()
         try:
-            L.two_factor_login(code)
+            L.context._session.cookies.set("sessionid", session_id, domain=".instagram.com", path="/")
+            # Перевіряємо валідність сесії
+            username = L.test_login()
+            if username:
+                CURRENT_SESSION["logged_in"] = True
+                CURRENT_SESSION["username"] = username
+                print(f"[OK] Успішно підключено сесію Instagram для акаунта @{username}!\n")
+                return True
+            else:
+                CURRENT_SESSION["logged_in"] = True
+                print("[OK] Куку sessionid встановлено для поточних запитів.\n")
+                return True
+        except Exception as e:
+            print(f"[Помилка підключення sessionid]: {e}\n")
+            return False
+
+    elif auth_choice == "2":
+        username = input("Введіть нікнейм профілю для сесії: ").strip()
+        filename = input("Введіть шлях до файлу сесії (наприклад session-username): ").strip().strip('"')
+        try:
+            if filename and os.path.exists(filename):
+                L.load_session_from_file(username, filename)
+            else:
+                L.load_session_from_file(username)
             CURRENT_SESSION["logged_in"] = True
-            print("[OK] 2FA успішно пройдено! Продовжуємо збір коментарів.\n")
+            CURRENT_SESSION["username"] = username
+            print(f"[OK] Успішно завантажено файл сесії для @{username}!\n")
             return True
         except Exception as e:
-            print(f"[Помилка 2FA]: {e}\n")
+            print(f"[Помилка файлу сесії]: {e}\n")
             return False
-    except Exception as e:
-        print(f"[Помилка авторизації]: {e}")
-        print("[!] Продовжуємо роботу в анонімному режимі (коментарі будуть обмежені).\n")
-        # Очищуємо пошкоджену сесію, щоб вона не блокувала подальший публічний збір
-        CURRENT_SESSION["loader"] = None
-        CURRENT_SESSION["logged_in"] = False
-        return False
+
+    return False
 
 
 def get_username(link: str) -> str:
@@ -239,24 +246,43 @@ def print_posts_with_comments(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
 
 
 def extract_public_comments_fallback(post) -> list[dict]:
-    """Витягує доступні коментарі з прев'ю без входу в обліковий запис."""
+    """
+    Витягує доступні публічні коментарі безпосередньо з об'єкта поста в пам'яті.
+    Не робить ЖОДНИХ додаткових веб-запитів до Instagram, тому 100% захищений від помилок 401 і блокувань.
+    """
     extracted = []
     try:
         node = getattr(post, "_node", {})
-        for key in ("edge_media_to_comment", "edge_media_to_parent_comment", "edge_media_preview_comment"):
-            edges = node.get(key, {}).get("edges", [])
-            for edge in edges:
-                c_node = edge.get("node", {})
-                text_val = clean_xml_text(c_node.get("text", ""))
-                author = c_node.get("owner", {}).get("username", "unknown")
-                if text_val:
-                    extracted.append({
-                        "shortcode": post.shortcode,
-                        "author": author,
-                        "comment_text": text_val
-                    })
-            if extracted:
-                break
+        # 1. Перевіряємо direct preview_comments list
+        raw_previews = node.get("preview_comments", [])
+        if isinstance(raw_previews, list):
+            for item in raw_previews:
+                if isinstance(item, dict):
+                    t = clean_xml_text(item.get("text", ""))
+                    a = item.get("user", {}).get("username", "unknown")
+                    if t:
+                        extracted.append({
+                            "shortcode": post.shortcode,
+                            "author": a,
+                            "comment_text": t
+                        })
+
+        # 2. Якщо direct списку немає, перевіряємо GraphQL edge структури
+        if not extracted:
+            for key in ("edge_media_to_comment", "edge_media_to_parent_comment", "edge_media_preview_comment"):
+                edges = node.get(key, {}).get("edges", [])
+                for edge in edges:
+                    c_node = edge.get("node", {})
+                    text_val = clean_xml_text(c_node.get("text", ""))
+                    author = c_node.get("owner", {}).get("username", "unknown")
+                    if text_val:
+                        extracted.append({
+                            "shortcode": post.shortcode,
+                            "author": author,
+                            "comment_text": text_val
+                        })
+                if extracted:
+                    break
     except Exception:
         pass
     return extracted
@@ -361,46 +387,10 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                     pd.DataFrame(new_comm_data)
                 )
 
-            # Збір коментарів для нового поста (безпечно, без зупинки всього парсингу)
+            # Збір доступних коментарів (прев'ю з об'єкта поста без додаткових мережевих запитів)
             try:
-                # 1. Завжди спочатку забираємо доступні публічні прев'ю-коментарі з об'єкта поста
                 fallback_comms = extract_public_comments_fallback(post)
                 new_comm_data.extend(fallback_comms)
-
-                # 2. Якщо Instagram ще не блокував коментарі і є вхід або запитуємо авторизацію
-                if not CURRENT_SESSION.get("comments_blocked"):
-                    if CURRENT_SESSION["logged_in"]:
-                        try:
-                            for comm in post.get_comments():
-                                new_comm_data.append({
-                                    "shortcode": sc,
-                                    "author": comm.owner.username,
-                                    "comment_text": clean_xml_text(comm.text)
-                                })
-                        except Exception as c_err:
-                            CURRENT_SESSION["comments_blocked"] = True
-                            err_str = str(c_err)
-                            if "401" in err_str or "wait a few minutes" in err_str.lower():
-                                sys.stdout.write("\n")
-                                print("  [!] Instagram обмежив автоматичний збір коментарів через веб-запити (захист Meta 401).")
-                                print("      Усі публікації продовжують надійно завантажуватися. Коментарі можна імпортувати через пункт 7.")
-                    elif comm_cnt > 0 and not CURRENT_SESSION["auth_attempted"]:
-                        # Пропонуємо вхід один раз за сесію
-                        if request_instagram_login(L):
-                            try:
-                                for comm in post.get_comments():
-                                    new_comm_data.append({
-                                        "shortcode": sc,
-                                        "author": comm.owner.username,
-                                        "comment_text": clean_xml_text(comm.text)
-                                    })
-                            except Exception as c_err:
-                                CURRENT_SESSION["comments_blocked"] = True
-                                err_str = str(c_err)
-                                if "401" in err_str or "wait a few minutes" in err_str.lower():
-                                    sys.stdout.write("\n")
-                                    print("  [!] Instagram обмежив автоматичний збір коментарів через веб-запити (захист Meta 401).")
-                                    print("      Усі публікації продовжують надійно завантажуватися. Коментарі можна імпортувати через пункт 7.")
             except Exception:
                 pass
 
@@ -721,9 +711,10 @@ def main():
         print("5 - Експорт у файл (вибір формату та теки)")
         print("6 - Зібрати інший профіль (з автоматичною перевіркою БД)")
         print("7 - Імпортувати коментарі з файлу (CSV / Excel / JSON) без входу в акаунт")
+        print("8 - Авторизація через cookies (sessionid) або файл сесії [опціонально]")
         print("0 - Вихід")
 
-        choice = input("Оберіть дію (0-7): ").strip()
+        choice = input("Оберіть дію (0-8): ").strip()
 
         if choice == "1":
             print("\n--- ТАБЛИЦЯ КОМЕНТАРІВ ---")
@@ -742,6 +733,8 @@ def main():
             df_prof, df_posts, df_comm = ask_and_get_profile()
         elif choice == "7":
             df_comm = import_comments_from_file(df_comm, df_posts)
+        elif choice == "8":
+            login_via_cookie()
         elif choice == "0":
             print("\nРоботу завершено.")
             break

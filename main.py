@@ -33,13 +33,18 @@ CURRENT_SESSION = {
 def get_instaloader_instance() -> instaloader.Instaloader:
     """Повертає об'єкт Instaloader, зберігаючи авторизацію в оперативній пам'яті."""
     if CURRENT_SESSION["loader"] is None:
-        CURRENT_SESSION["loader"] = instaloader.Instaloader(
+        loader = instaloader.Instaloader(
             download_pictures=False,
             download_videos=False,
             download_video_thumbnails=False,
             save_metadata=False,
-            quiet=True
+            quiet=True,
+            max_connection_attempts=1
         )
+        loader.context.max_connection_attempts = 1
+        # Запобігаємо нескінченному зависанню [retrying; skip with ^C] при блокуваннях 401 / 429
+        loader.context.fatal_status_codes = [400, 401, 403, 429]
+        CURRENT_SESSION["loader"] = loader
     return CURRENT_SESSION["loader"]
 
 
@@ -317,16 +322,24 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                         })
                         collected_for_post += 1
                     break
-                except (instaloader.exceptions.LoginRequiredException,
+                except (instaloader.exceptions.ConnectionException,
+                        instaloader.exceptions.LoginRequiredException,
                         instaloader.exceptions.QueryReturnedForbiddenException,
-                        instaloader.exceptions.QueryReturnedBadRequestException):
-                    # Якщо Instagram вимагає вхід, пропонуємо безпечно ввести логін/пароль
+                        instaloader.exceptions.QueryReturnedBadRequestException) as err:
+                    err_str = str(err)
+                    # Якщо Instagram вимагає вхід і ми ще не запитували
                     if not CURRENT_SESSION["logged_in"] and not CURRENT_SESSION["auth_attempted"]:
                         if request_instagram_login(L):
-                            # Успішно увійшли — повторюємо спробу збору коментарів для цього ж поста
+                            # Успішно увійшли — повторюємо спробу збору для цього ж поста
                             continue
-                    
-                    # Якщо авторизація не відбулась — беремо доступні публічні прев'ю-коментарі
+
+                    # Якщо Instagram видав 401 або ліміт "Please wait a few minutes"
+                    if "401" in err_str or "wait a few minutes" in err_str.lower():
+                        if not closed_comments_warned:
+                            print("  [!] Instagram увімкнув тимчасовий антиспам-ліміт: 'Please wait a few minutes before you try again.'")
+                            print("      (Програма зберігає доступні прев'ю-коментарі; повну базу можна імпортувати через пункт 7 без очікування).")
+                            closed_comments_warned = True
+
                     fallback_comms = extract_public_comments_fallback(post)
                     new_comm_data.extend(fallback_comms)
                     collected_for_post += len(fallback_comms)

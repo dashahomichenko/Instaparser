@@ -290,115 +290,149 @@ def extract_public_comments_fallback(post) -> list[dict]:
 
 def get_or_sync_profile(url: str, max_posts: int | None = None):
     """
-    Автоматично дістає дані з PostgreSQL.
-    Якщо в БД даних немає або не вистачає потрібної кількості постів —
-    програма САМОСТІЙНО довантажує лише відсутні пости з Instagram без зайвих запитань.
-    Якщо коментарі закриті — пропонує безпечну авторизацію (пароль ніде не зберігається).
+    Розумна двостороння синхронізація з PostgreSQL:
+    1. Перевіряє наявність даних у базі.
+    2. Підключається до Instagram та перевіряє зміни:
+       - Виявляє нові публікації, яких ще немає в базі, та додає їх.
+       - Виявляє зміни в існуючих постах (зростання лайків, нові коментарі, редагування тексту) та оновлює їх.
+    3. Якщо Instagram недоступний або лімітований (офлайн / 401 / 429) — плавно використовує збережені дані з PostgreSQL.
     """
     username = get_username(url)
     print(f"\n[Перевірка] Перевіряємо наявність даних для @{username} у базі PostgreSQL...")
 
-    # 1. Завантажуємо все, що вже збережено в базі
+    # 1. Завантажуємо наявні дані з бази для порівняння
     db_prof, db_posts, db_comm = database.fetch_profile_from_db(username)
-    existing_shortcodes = set(db_posts["shortcode"].dropna().astype(str)) if not db_posts.empty else set()
+    
+    existing_posts_map = {}
+    if not db_posts.empty:
+        for _, row in db_posts.iterrows():
+            sc = str(row.get("shortcode", "")).strip()
+            if sc:
+                existing_posts_map[sc] = {
+                    "likes": int(row.get("likes", 0) or 0),
+                    "comments_count": int(row.get("comments_count", 0) or 0),
+                    "post_caption": str(row.get("post_caption", "") or "").strip(),
+                    "post_date": row.get("post_date")
+                }
 
-    # 2. Перевіряємо, чи в базі вже є ВСІ пости, які просив користувач
-    if not db_prof.empty and not db_posts.empty:
-        if max_posts is not None and len(db_posts) >= max_posts:
-            print(f"[БД] Усі необхідні публікації ({max_posts} шт.) вже є в базі даних. Миттєво підтягуємо з БД!")
-            sliced_posts = db_posts.head(max_posts)
-            valid_sc = set(sliced_posts["shortcode"])
-            sliced_comm = db_comm[db_comm["shortcode"].isin(valid_sc)] if not db_comm.empty else pd.DataFrame()
-            return db_prof, sliced_posts, sliced_comm
-        elif max_posts is not None:
-            diff = max_posts - len(db_posts)
-            print(f"[БД] У базі знайдено {len(db_posts)} постів. Автоматично довантажуємо ще {diff} відсутніх з Instagram...")
-        else:
-            print(f"[БД] У базі є {len(db_posts)} постів. Шукаємо нові/відсутні публікації в Instagram...")
+    if existing_posts_map:
+        print(f"[БД] У базі знайдено {len(existing_posts_map)} збережених постів для @{username}.")
+        print("[Синхронізація] Підключаємося до Instagram для перевірки нових постів та оновлень...")
     else:
         print(f"[БД] Профіль @{username} у базі відсутній. Починаємо первинне завантаження з Instagram...")
 
-    # 3. Підвантаження відсутніх постів з Instagram
-    new_prof_data, new_posts_data, new_comm_data = [], [], []
+    new_prof_data = []
+    posts_to_upsert = []
+    new_comm_data = []
+    
+    new_posts_count = 0
+    updated_posts_count = 0
+    unchanged_posts_count = 0
+    processed_count = 0
+    consecutive_unchanged = 0
 
     try:
         L = get_instaloader_instance()
-
         profile = instaloader.Profile.from_username(L.context, username)
         followers = profile.followers or 0
         bio = clean_xml_text(profile.biography)
         full_name = clean_xml_text(profile.full_name)
+        total_media = getattr(profile, "mediacount", None) or (len(existing_posts_map) + 1)
 
         new_prof_data.append({
             "username": profile.username,
             "full_name": full_name,
             "bio": bio,
             "followers": followers,
-            "posts_count": getattr(profile, "mediacount", None) or (len(db_posts) + 1),
+            "posts_count": total_media,
             "profile_url": f"https://www.instagram.com/{profile.username}/"
         })
 
-        collected_total_posts = len(db_posts)
-        consecutive_existing = 0
+        target_total = max_posts if max_posts is not None else total_media
 
         for post in profile.get_posts():
             sc = str(post.shortcode).strip()
-
-            # Якщо цей пост вже є в БД — пропускаємо його, бо він вже збережений!
-            if sc in existing_shortcodes:
-                consecutive_existing += 1
-                # Якщо користувач не вказав ліміт і 4 пости поспіль вже є в БД — вся історія вже актуальна
-                if max_posts is None and consecutive_existing >= 4 and len(db_posts) >= 10:
-                    break
-                continue
-
-            consecutive_existing = 0
-
-            # Новий пост, якого ще немає в базі
-            collected_total_posts += 1
-            post_url = f"https://www.instagram.com/p/{sc}/"
-            caption = clean_xml_text(post.caption or "")
             likes = post.likes if post.likes is not None else 0
             comm_cnt = post.comments if post.comments is not None else 0
+            caption = clean_xml_text(post.caption or "")
+            post_url = f"https://www.instagram.com/p/{sc}/"
+            post_date = getattr(post, "date_utc", None)
 
-            new_posts_data.append({
-                "username": profile.username,
-                "shortcode": sc,
-                "post_caption": caption,
-                "likes": likes,
-                "comments_count": comm_cnt,
-                "post_url": post_url
-            })
+            processed_count += 1
+            is_new = sc not in existing_posts_map
+
+            if is_new:
+                new_posts_count += 1
+                consecutive_unchanged = 0
+                status_label = "Новий"
+                posts_to_upsert.append({
+                    "username": profile.username,
+                    "shortcode": sc,
+                    "post_caption": caption,
+                    "likes": likes,
+                    "comments_count": comm_cnt,
+                    "post_url": post_url,
+                    "post_date": post_date
+                })
+            else:
+                old_meta = existing_posts_map[sc]
+                has_changed = (
+                    old_meta["likes"] != likes or
+                    old_meta["comments_count"] != comm_cnt or
+                    old_meta["post_caption"] != caption
+                )
+                if has_changed:
+                    updated_posts_count += 1
+                    consecutive_unchanged = 0
+                    status_label = "Оновлено"
+                    posts_to_upsert.append({
+                        "username": profile.username,
+                        "shortcode": sc,
+                        "post_caption": caption,
+                        "likes": likes,
+                        "comments_count": comm_cnt,
+                        "post_url": post_url,
+                        "post_date": post_date
+                    })
+                else:
+                    unchanged_posts_count += 1
+                    consecutive_unchanged += 1
+                    status_label = "Актуальний"
 
             # Відображення динамічної шкали прогресу
-            target_total = max_posts if max_posts is not None else getattr(profile, "mediacount", None)
             render_progress_bar(
-                current=collected_total_posts,
+                current=processed_count,
                 total=target_total,
-                prefix="Збір постів",
-                extra=f"[{sc}] 👍{likes} 💬{comm_cnt}"
+                prefix="Синхронізація",
+                extra=f"[{sc}] {status_label} 👍{likes} 💬{comm_cnt}"
             )
 
-            # Автозбереження кожні 3 пости, щоб жоден пост не загубився при раптовому таймауті
-            if len(new_posts_data) % 3 == 0:
+            # Автозбереження кожні 5 записів
+            if len(posts_to_upsert) >= 5:
                 database.save_to_postgres(
                     pd.DataFrame(new_prof_data),
-                    pd.DataFrame(new_posts_data),
+                    pd.DataFrame(posts_to_upsert),
                     pd.DataFrame(new_comm_data)
                 )
 
-            # Збір доступних коментарів (прев'ю з об'єкта поста без додаткових мережевих запитів)
+            # Безпечний збір прев'ю коментарів без додаткових мережевих викликів
             try:
                 fallback_comms = extract_public_comments_fallback(post)
                 new_comm_data.extend(fallback_comms)
             except Exception:
                 pass
 
-            time.sleep(0.8)
-            if max_posts is not None and collected_total_posts >= max_posts:
+            time.sleep(0.7)
+
+            # Умова завершення, якщо досягнуто вказану користувачем кількість постів
+            if max_posts is not None and processed_count >= max_posts:
                 break
 
-        # Завершення шкали прогресу новим рядком після завершення циклу
+            # Розумне завершення для повного збору: якщо 10 постів підряд без змін, старий архів вже зафіксований
+            if max_posts is None and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
+                break
+
+        # Завершення шкали прогресу
         sys.stdout.write("\n")
         sys.stdout.flush()
 
@@ -407,45 +441,60 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
         sys.stdout.flush()
         err_msg = str(e)
         if "429" in err_msg or "too many requests" in err_msg.lower():
-            print("\n[Ліміт Instagram] Instagram тимчасово обмежив швидкість запитів (код 429).")
-            print("  Усі зібрані пости вже збережено в базі! Завдяки автосинхронізації ви можете продовжити пізніше.")
+            print("\n[Ліміт Instagram] Instagram тимчасово обмежив частоту запитів (код 429).")
         elif "401" in err_msg or "wait a few minutes" in err_msg.lower():
-            print("\n[Ліміт Instagram] Instagram попросив зробити невелику паузу (захист від масового парсингу).")
-            print("  Усі зібрані пости збережено в базі!")
+            print("\n[Ліміт Instagram] Instagram попросив зробити паузу перед повторними запитами.")
         else:
-            print(f"\n[Увага] Instagram повідомив: {e}")
+            print(f"\n[Увага] Не вдалося перевірити онлайн-оновлення в Instagram: {e}")
 
-        if not db_posts.empty and not new_posts_data:
-            print("[БД] Використовуємо всі наявні дані, збережені раніше в базі даних.")
-            return db_prof, db_posts, db_comm
+        # Зберігаємо все, що встигли зібрати до помилки
+        if posts_to_upsert or not pd.DataFrame(new_prof_data).empty:
+            database.save_to_postgres(
+                pd.DataFrame(new_prof_data),
+                pd.DataFrame(posts_to_upsert),
+                pd.DataFrame(new_comm_data)
+            )
 
-    # 4. Зберігаємо нові унікальні записи в PostgreSQL
+        if not db_posts.empty:
+            print(f"[БД] Працюємо в автономному режимі: використовуємо збережені дані з бази PostgreSQL ({len(db_posts)} постів).")
+            sliced_posts = db_posts.head(max_posts) if max_posts is not None else db_posts
+            valid_scs = set(sliced_posts["shortcode"])
+            sliced_comm = db_comm[db_comm["shortcode"].isin(valid_scs)] if not db_comm.empty else pd.DataFrame()
+            return db_prof, sliced_posts, sliced_comm
+
+    # Зберігаємо всі зафіксовані зміни в PostgreSQL
     df_new_prof = pd.DataFrame(new_prof_data)
-    df_new_posts = pd.DataFrame(new_posts_data)
+    df_upsert_posts = pd.DataFrame(posts_to_upsert)
     df_new_comm = pd.DataFrame(new_comm_data)
 
-    if not df_new_posts.empty or not df_new_comm.empty:
-        database.save_to_postgres(df_new_prof, df_new_posts, df_new_comm)
-        print(f"[БД] Успішно збережено в PostgreSQL: {len(df_new_posts)} нових постів та {len(df_new_comm)} коментарів.")
-    elif not df_new_prof.empty and db_prof.empty:
-        database.save_to_postgres(df_new_prof, pd.DataFrame(), pd.DataFrame())
-        print(f"[БД] Збережено профіль @{username} у базі даних.")
-    else:
-        print("[БД] Нових постів в Instagram не виявлено (усі наявні вже збережено в базі).")
+    if not df_upsert_posts.empty or not df_new_comm.empty or not df_new_prof.empty:
+        database.save_to_postgres(df_new_prof, df_upsert_posts, df_new_comm)
 
-    # 5. Отримуємо фінальну повну картину з бази даних
+    # Виводимо детальний звіт синхронізації
+    print(f"\n[Синхронізація] Результат перевірки з Instagram для @{username}:")
+    print(f"  • Перевірено публікацій: {processed_count}")
+    if new_posts_count > 0:
+        print(f"  • Нових публікацій додано до бази: {new_posts_count}")
+    if updated_posts_count > 0:
+        print(f"  • Існуючих публікацій оновлено (змінилися лайки/коментарі/опис): {updated_posts_count}")
+    if unchanged_posts_count > 0:
+        print(f"  • Без змін (вже актуальні в базі): {unchanged_posts_count}")
+    if new_posts_count == 0 and updated_posts_count == 0 and processed_count > 0:
+        print(f"  • Усі перевірені публікації ({processed_count} шт.) в базі даних повністю актуальні.")
+
+    # Отримуємо фінальні актуальні дані з PostgreSQL
     final_prof, final_posts, final_comm = database.fetch_profile_from_db(username)
     if not final_posts.empty:
         if max_posts is not None:
             final_posts = final_posts.head(max_posts)
             valid_scs = set(final_posts["shortcode"])
             final_comm = final_comm[final_comm["shortcode"].isin(valid_scs)] if not final_comm.empty else pd.DataFrame()
-        print(f"[Готово] Завантажено {len(final_posts)} постів з бази даних PostgreSQL.")
+        print(f"[Готово] Завантажено {len(final_posts)} актуальних постів з бази даних PostgreSQL.")
         return final_prof, final_posts, final_comm
 
-    # Якщо база недоступна — об'єднуємо таблиці в пам'яті через Pandas
+    # Якщо PostgreSQL виявився недоступним — використовуємо таблиці в пам'яті
     merged_prof = pd.concat([db_prof, df_new_prof], ignore_index=True).drop_duplicates(subset=["username"], keep="last")
-    merged_posts = pd.concat([db_posts, df_new_posts], ignore_index=True).drop_duplicates(subset=["shortcode"], keep="first")
+    merged_posts = pd.concat([db_posts, df_upsert_posts], ignore_index=True).drop_duplicates(subset=["shortcode"], keep="first")
     merged_comm = pd.concat([db_comm, df_new_comm], ignore_index=True).drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
     if max_posts is not None:
         merged_posts = merged_posts.head(max_posts)

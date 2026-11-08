@@ -54,8 +54,12 @@ def init_db(db_url: str = DEFAULT_DB_URL):
         post_caption TEXT,
         likes INT DEFAULT 0,
         comments_count INT DEFAULT 0,
-        post_url TEXT
+        post_url TEXT,
+        post_date TIMESTAMP
     );
+
+    -- Додати колонку post_date для сортування за часом публікації
+    ALTER TABLE posts ADD COLUMN IF NOT EXISTS post_date TIMESTAMP;
 
     CREATE TABLE IF NOT EXISTS comments (
         id SERIAL PRIMARY KEY,
@@ -140,18 +144,23 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
                     likes = int(row.get("likes", 0) or 0)
                     cc = int(row.get("comments_count", 0) or 0)
                     url = str(row.get("post_url", "") or f"https://www.instagram.com/p/{sc}/")
+                    pd_raw = row.get("post_date")
+                    pd_val = None
+                    if pd_raw is not None and not pd.isna(pd_raw) and str(pd_raw).strip() not in ("", "None", "NaT"):
+                        pd_val = pd_raw
 
                     conn.execute(
                         text("""
-                            INSERT INTO posts (shortcode, username, post_caption, likes, comments_count, post_url)
-                            VALUES (:sc, :u, :cap, :likes, :cc, :url)
+                            INSERT INTO posts (shortcode, username, post_caption, likes, comments_count, post_url, post_date)
+                            VALUES (:sc, :u, :cap, :likes, :cc, :url, :pd)
                             ON CONFLICT (shortcode) DO UPDATE SET
                                 post_caption = EXCLUDED.post_caption,
                                 likes = EXCLUDED.likes,
                                 comments_count = EXCLUDED.comments_count,
-                                post_url = EXCLUDED.post_url;
+                                post_url = EXCLUDED.post_url,
+                                post_date = COALESCE(EXCLUDED.post_date, posts.post_date);
                         """),
-                        {"sc": sc, "u": u or None, "cap": cap, "likes": likes, "cc": cc, "url": url}
+                        {"sc": sc, "u": u or None, "cap": cap, "likes": likes, "cc": cc, "url": url, "pd": pd_val}
                     )
 
             # 3. Збереження коментарів (ON CONFLICT DO NOTHING)
@@ -208,9 +217,9 @@ def fetch_profile_from_db(username: str, db_url: str = DEFAULT_DB_URL):
             if df_prof.empty:
                 return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
-            # Читаємо пости
+            # Читаємо пости, сортуючи від найновіших до найстаріших
             df_posts = pd.read_sql(
-                text("SELECT * FROM posts WHERE LOWER(username) = :u"),
+                text("SELECT * FROM posts WHERE LOWER(username) = :u ORDER BY post_date DESC NULLS LAST, shortcode DESC"),
                 conn,
                 params={"u": clean_u}
             )
@@ -251,7 +260,7 @@ def load_all_from_postgres(db_url: str = DEFAULT_DB_URL):
         engine = get_engine(db_url)
         with engine.connect() as conn:
             df_prof = pd.read_sql("SELECT * FROM profiles ORDER BY username", conn)
-            df_posts = pd.read_sql("SELECT * FROM posts ORDER BY shortcode", conn)
+            df_posts = pd.read_sql("SELECT * FROM posts ORDER BY post_date DESC NULLS LAST, shortcode DESC", conn)
             df_comm = pd.read_sql("SELECT id, shortcode, author, comment_text FROM comments ORDER BY id", conn)
             return df_prof, df_posts, df_comm
     except Exception as e:

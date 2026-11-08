@@ -23,8 +23,6 @@ Open your terminal (Command Prompt, PowerShell, or VS Code Terminal) and install
 py -3.12 -m pip install pandas instaloader sqlalchemy psycopg2-binary openpyxl python-docx docx2pdf
 
 
-(Optional: If you also run the web dashboard version, add streamlit to the command above).
-
 2. Database Setup (PostgreSQL in Docker)
 
 The application connects to a PostgreSQL database named instagram_nlp running on port 5433.
@@ -69,36 +67,3 @@ Interactive Console Menu:
 7 — Load all previously saved records directly from the PostgreSQL Docker container.
 
 0 — Exit the application.
-
-🇺🇦 Опис українською (Ukrainian Version)
-
-Instaparser — це консольний застосунок на Python для збору, групування та збереження текстових даних з Instagram: описів профілів (біо), текстів публікацій та коментарів. Програма автоматично зберігає зібрані таблиці у СКБД PostgreSQL (через Docker-контейнер) та експортує звіти у формати .docx, .pdf, .xlsx та .csv.
-
-1. Встановлення бібліотек
-
-Для роботи програми потрібен Python 3.12. Встановіть усі необхідні пакети однією командою в терміналі:
-
-py -3.12 -m pip install pandas instaloader sqlalchemy psycopg2-binary openpyxl python-docx docx2pdf
-
-
-2. Запуск бази даних PostgreSQL (Docker)
-
-Програма налаштована на роботу з контейнером PostgreSQL на зовнішньому порту 5433 (база даних instagram_nlp).
-
-Створення та перший запуск контейнера:
-
-docker run --name instagram_postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=instagram_nlp -p 5433:5432 -v instagram_pgdata:/var/lib/postgresql/data -d postgres:16
-
-
-Повторний запуск існуючого контейнера:
-
-docker start instagram_postgres
-
-
-Робота без БД: Якщо запустити програму на іншому комп'ютері без Docker та PostgreSQL, парсинг, перегляд таблиць у консолі та експорт у файли працюватимуть у штатному режимі через оперативну пам'ять (Pandas).
-
-3. Запуск програми
-
-Перейдіть у папку з проєктом у терміналі та виконайте команду:
-
-py -3.12 main.py

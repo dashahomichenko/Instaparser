@@ -150,96 +150,149 @@ def extract_public_comments_fallback(post) -> list[dict]:
     return extracted
 
 
-def parse_profile(url: str, max_posts=None, max_comments=None):
+def get_or_sync_profile(url: str, max_posts: int | None = None):
     """
-    Збирає профіль, пости та коментарі за допомогою Instaloader.
-    Безпечно зберігає зібране в нормалізовану базу PostgreSQL.
+    Автоматично дістає дані з PostgreSQL.
+    Якщо в БД даних немає або не вистачає потрібної кількості постів —
+    програма САМОСТІЙНО довантажує лише відсутні пости з Instagram без зайвих запитань.
     """
     username = get_username(url)
-    L = instaloader.Instaloader(
-        download_pictures=False,
-        download_videos=False,
-        download_video_thumbnails=False,
-        save_metadata=False,
-        quiet=True
-    )
+    print(f"\n[Перевірка] Перевіряємо наявність даних для @{username} у базі PostgreSQL...")
 
-    profiles, posts, comments = [], [], []
-    print(f"\nЗбираємо свіжі дані з Instagram для @{username}...")
+    # 1. Завантажуємо все, що вже збережено в базі
+    db_prof, db_posts, db_comm = database.fetch_profile_from_db(username)
+    existing_shortcodes = set(db_posts["shortcode"].dropna().astype(str)) if not db_posts.empty else set()
+
+    # 2. Перевіряємо, чи в базі вже є ВСІ пости, які просив користувач
+    if not db_prof.empty and not db_posts.empty:
+        if max_posts is not None and len(db_posts) >= max_posts:
+            print(f"[БД] Усі необхідні публікації ({max_posts} шт.) вже є в базі даних. Миттєво підтягуємо з БД!")
+            sliced_posts = db_posts.head(max_posts)
+            valid_sc = set(sliced_posts["shortcode"])
+            sliced_comm = db_comm[db_comm["shortcode"].isin(valid_sc)] if not db_comm.empty else pd.DataFrame()
+            return db_prof, sliced_posts, sliced_comm
+        elif max_posts is not None:
+            diff = max_posts - len(db_posts)
+            print(f"[БД] У базі знайдено {len(db_posts)} постів. Автоматично довантажуємо ще {diff} відсутніх з Instagram...")
+        else:
+            print(f"[БД] У базі є {len(db_posts)} постів. Шукаємо нові/відсутні публікації в Instagram...")
+    else:
+        print(f"[БД] Профіль @{username} у базі відсутній. Починаємо первинне завантаження з Instagram...")
+
+    # 3. Підвантаження відсутніх постів з Instagram
+    new_prof_data, new_posts_data, new_comm_data = [], [], []
 
     try:
+        L = instaloader.Instaloader(
+            download_pictures=False,
+            download_videos=False,
+            download_video_thumbnails=False,
+            save_metadata=False,
+            quiet=True
+        )
+
         profile = instaloader.Profile.from_username(L.context, username)
         followers = profile.followers or 0
         bio = clean_xml_text(profile.biography)
         full_name = clean_xml_text(profile.full_name)
 
-        # Не виводимо None: просто фіксуємо кількість зібраних постів
-        print(f"[OK] Профіль @{profile.username}: підписників — {followers}")
+        new_prof_data.append({
+            "username": profile.username,
+            "full_name": full_name,
+            "bio": bio,
+            "followers": followers,
+            "posts_count": getattr(profile, "mediacount", None) or (len(db_posts) + 1),
+            "profile_url": f"https://www.instagram.com/{profile.username}/"
+        })
 
         closed_comments_warned = False
-        for i, post in enumerate(profile.get_posts()):
-            if max_posts is not None and i >= max_posts:
-                break
+        collected_total_posts = len(db_posts)
 
-            post_url = f"https://www.instagram.com/p/{post.shortcode}/"
+        for post in profile.get_posts():
+            sc = str(post.shortcode).strip()
+
+            # Якщо цей пост вже є в БД — пропускаємо його, бо він вже збережений!
+            if sc in existing_shortcodes:
+                continue
+
+            # Новий пост, якого ще немає в базі
+            collected_total_posts += 1
+            post_url = f"https://www.instagram.com/p/{sc}/"
             caption = clean_xml_text(post.caption or "")
             likes = post.likes if post.likes is not None else 0
             comm_cnt = post.comments if post.comments is not None else 0
 
-            posts.append({
+            new_posts_data.append({
                 "username": profile.username,
-                "shortcode": post.shortcode,
+                "shortcode": sc,
                 "post_caption": caption,
                 "likes": likes,
                 "comments_count": comm_cnt,
                 "post_url": post_url
             })
-            print(f"  -> Оброблено пост {i + 1}: [{post.shortcode}] (Лайків: {likes})")
+            print(f"  -> [Довантажено новий пост {collected_total_posts}]: [{sc}] (Лайків: {likes})")
 
-            # Коментарі до поста
+            # Збір коментарів для нового поста
             collected_for_post = 0
             try:
-                for j, comm in enumerate(post.get_comments()):
-                    if max_comments is not None and j >= max_comments:
-                        break
-                    comments.append({
-                        "shortcode": post.shortcode,
+                for comm in post.get_comments():
+                    new_comm_data.append({
+                        "shortcode": sc,
                         "author": comm.owner.username,
                         "comment_text": clean_xml_text(comm.text)
                     })
                     collected_for_post += 1
             except Exception:
                 fallback_comms = extract_public_comments_fallback(post)
-                comments.extend(fallback_comms)
+                new_comm_data.extend(fallback_comms)
                 collected_for_post += len(fallback_comms)
                 if not closed_comments_warned and collected_for_post == 0:
-                    print("  [!] Instagram приховує повний список коментарів без входу (використовуйте пункт 7 для імпорту з файлу).")
+                    print("  [!] Instagram приховує повний список коментарів без входу (доступний імпорт із файлу у пункті 7).")
                     closed_comments_warned = True
 
             time.sleep(1.0)
-
-        profiles.append({
-            "username": profile.username,
-            "full_name": full_name,
-            "bio": bio,
-            "followers": followers,
-            "posts_count": len(posts),
-            "profile_url": f"https://www.instagram.com/{profile.username}/"
-        })
+            if max_posts is not None and collected_total_posts >= max_posts:
+                break
 
     except Exception as e:
-        print(f"[Помилка парсингу]: {e}")
+        print(f"[Увага] Instagram повідомив: {e}")
+        if not db_posts.empty:
+            print("[БД] Використовуємо всі наявні дані, збережені раніше в базі даних.")
+            return db_prof, db_posts, db_comm
 
-    df_prof = pd.DataFrame(profiles)
-    df_posts = pd.DataFrame(posts)
-    df_comm = pd.DataFrame(comments)
+    # 4. Зберігаємо нові унікальні записи в PostgreSQL
+    df_new_prof = pd.DataFrame(new_prof_data)
+    df_new_posts = pd.DataFrame(new_posts_data)
+    df_new_comm = pd.DataFrame(new_comm_data)
 
-    # Збереження в PostgreSQL без дублювання
-    saved, msg = database.save_to_postgres(df_prof, df_posts, df_comm)
-    if saved:
-        print(f"[БД] {msg}")
+    if not df_new_posts.empty or not df_new_comm.empty or not df_new_prof.empty:
+        database.save_to_postgres(df_new_prof, df_new_posts, df_new_comm)
+        print(f"[БД] Успішно збережено в PostgreSQL: {len(df_new_posts)} нових постів та {len(df_new_comm)} коментарів.")
 
-    return df_prof, df_posts, df_comm
+    # 5. Отримуємо фінальну повну картину з бази даних
+    final_prof, final_posts, final_comm = database.fetch_profile_from_db(username)
+    if not final_posts.empty:
+        if max_posts is not None:
+            final_posts = final_posts.head(max_posts)
+            valid_scs = set(final_posts["shortcode"])
+            final_comm = final_comm[final_comm["shortcode"].isin(valid_scs)] if not final_comm.empty else pd.DataFrame()
+        return final_prof, final_posts, final_comm
+
+    # Якщо база недоступна — об'єднуємо таблиці в пам'яті через Pandas
+    merged_prof = pd.concat([db_prof, df_new_prof], ignore_index=True).drop_duplicates(subset=["username"], keep="last")
+    merged_posts = pd.concat([db_posts, df_new_posts], ignore_index=True).drop_duplicates(subset=["shortcode"], keep="first")
+    merged_comm = pd.concat([db_comm, df_new_comm], ignore_index=True).drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
+    if max_posts is not None:
+        merged_posts = merged_posts.head(max_posts)
+    return merged_prof, merged_posts, merged_comm
+
+
+def ask_and_get_profile():
+    """Запитує посилання на профіль та автоматично отримує або синхронізує дані з БД."""
+    url = input("Введіть посилання або нікнейм профілю Instagram: ").strip()
+    limit_str = input("Скільки постів потрібно? (Натисніть Enter, щоб зібрати ВСІ доступні): ").strip()
+    max_posts = int(limit_str) if limit_str.isdigit() and int(limit_str) > 0 else None
+    return get_or_sync_profile(url, max_posts=max_posts)
 
 
 def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing: pd.DataFrame) -> pd.DataFrame:
@@ -450,27 +503,10 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
                 print(f"[Увага] Не вдалося конвертувати у PDF ({e}). Збережено Word: {os.path.abspath(docx_path)}")
 
 
-def ask_and_get_profile():
-    """Перевіряє наявність профілю в БД. Якщо є — пропонує взяти звідти або парсити наново."""
-    url = input("Введіть посилання або нікнейм профілю Instagram: ").strip()
-    username = get_username(url)
-
-    db_prof, db_posts, db_comm = database.fetch_profile_from_db(username)
-    if db_prof is not None and not db_prof.empty:
-        print(f"\n[БД] Профіль @{username} знайдено в PostgreSQL! (Постів: {len(db_posts)}, Коментарів: {len(db_comm)})")
-        act = input("Натисніть Enter, щоб миттєво взяти з БД, або введіть '1' для свіжого парсингу: ").strip()
-        if act != "1":
-            return db_prof, db_posts, db_comm
-
-    limit_str = input("Скільки постів завантажити? (Enter = ВСІ доступні): ").strip()
-    max_posts = int(limit_str) if limit_str.isdigit() and int(limit_str) > 0 else None
-    return parse_profile(url, max_posts=max_posts)
-
-
 def main():
     print("=== КОНСОЛЬНИЙ ПАРСЕР INSTAGRAM ===")
-    
-    # Інформуємо про стан підключення до Docker
+
+    # Перевірка наявності підключення до Docker
     db_stats = database.get_db_stats()
     if db_stats["connected"]:
         print(f"[БД] PostgreSQL у Docker підключено (порт 5433). Збережено: {db_stats['profiles']} проф., {db_stats['posts']} постів.")
@@ -478,7 +514,7 @@ def main():
         print("[БД] Docker офлайн — дані зберігаються в оперативній пам'яті (Pandas).")
 
     print("\nЯк завантажити початкові дані?")
-    print("1 - Ввести посилання на профіль Instagram (або завантажити з БД)")
+    print("1 - Ввести посилання на профіль Instagram")
     print("2 - Завантажити готові тестові дані (без очікування)")
     start_choice = input("Ваш вибір (1 або 2): ").strip()
 
@@ -499,7 +535,7 @@ def main():
         print("3 - Вивести таблицю з постами та описами постів")
         print("4 - Вивести пости разом із їхніми коментарями")
         print("5 - Експорт у файл (вибір формату та теки)")
-        print("6 - Зібрати або дістати з БД інший профіль")
+        print("6 - Зібрати інший профіль (з автоматичною перевіркою БД)")
         print("7 - Імпортувати коментарі з файлу (CSV / Excel / JSON) без входу в акаунт")
         print("0 - Вихід")
 

@@ -57,6 +57,7 @@ def load_cached_session(L: instaloader.Instaloader) -> bool:
             return True
         elif "sessionid" in cookies:
             CURRENT_SESSION["logged_in"] = True
+            CURRENT_SESSION["username"] = "невідомий"
             print("[Сесія] Знайдено збережені кукі sessionid. Автоматично підключено!")
             return True
     except Exception:
@@ -64,15 +65,17 @@ def load_cached_session(L: instaloader.Instaloader) -> bool:
     return False
 
 
-def save_cached_session(L: instaloader.Instaloader, username: str | None = None):
-    """Зберігає сесію у локальний JSON-файл для збереження між перезапусками."""
+def save_cached_session(L: instaloader.Instaloader, username: str | None = ""):
+    """Зберігає сесію у локальний JSON-файл. username="" — взяти поточний, None — не зберігати нікнейм."""
+    if username == "":
+        username = CURRENT_SESSION.get("username")
     try:
         cookies = L.context._session.cookies.get_dict()
         filtered = {k: v for k, v in cookies.items() if k in ("sessionid", "ds_user_id", "csrftoken", "mid", "ig_did")}
         if not filtered and "sessionid" in cookies:
             filtered["sessionid"] = cookies["sessionid"]
         data = {
-            "username": username or CURRENT_SESSION.get("username"),
+            "username": username,
             "cookies": filtered
         }
         with open(SESSION_CACHE_FILE, "w", encoding="utf-8") as f:
@@ -105,8 +108,10 @@ def shortcode_to_mediaid(code: str) -> int:
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     media_id = 0
     for letter in str(code).strip():
-        if letter in alphabet:
-            media_id = (media_id * 64) + alphabet.index(letter)
+        idx = alphabet.find(letter)
+        if idx < 0:
+            return 0  # некоректний shortcode (напр. "Post_1" з демо-даних) — не вгадуємо id
+        media_id = (media_id * 64) + idx
     return media_id
 
 
@@ -215,12 +220,13 @@ def login_via_cookie() -> bool:
                 print(f"  🔒 Сесію збережено: вона діятиме автоматично при наступних запусках.\n")
                 return True
             else:
-                fallback_name = f"user_{ds_user_id}" if ds_user_id else "authorized_user"
-                L.context.username = fallback_name
+                # Нікнейм не підтверджено — не вигадуємо його і не зберігаємо на диск
+                display_name = f"невідомий (id {ds_user_id})" if ds_user_id else "невідомий"
                 CURRENT_SESSION["logged_in"] = True
-                CURRENT_SESSION["username"] = fallback_name
-                save_cached_session(L, fallback_name)
-                print(f"[OK] Куку sessionid успішно встановлено (@{fallback_name})! Коментарі активовано для збору.\n")
+                CURRENT_SESSION["username"] = display_name
+                save_cached_session(L, None)
+                print(f"[Увага] Кукі встановлено, але перевірити сесію через API не вдалося ({display_name}).")
+                print("  Якщо збір коментарів не працює — оновіть sessionid.\n")
                 return True
         except Exception as e:
             print(f"[Помилка підключення sessionid]: {e}\n")
@@ -260,13 +266,19 @@ def fetch_comments_by_shortcode(sc: str, L: instaloader.Instaloader, max_comment
         return []
 
     comments = []
+    params = {"can_support_threading": "true"}
     try:
-        res = L.context.get_iphone_json(f"api/v1/media/{media_id}/comments/", {"can_support_threading": "true"})
-        if res.get("status") == "ok":
-            raw_list = res.get("comments", [])
-            for item in raw_list:
+        # Йдемо по сторінках, поки не набрали max_comments або не закінчились коментарі
+        while len(comments) < max_comments:
+            res = L.context.get_iphone_json(f"api/v1/media/{media_id}/comments/", dict(params))
+            if res.get("status") != "ok":
+                break
+            page_items = res.get("comments", []) or []
+            if not page_items:
+                break  # порожня сторінка — захист від нескінченного циклу пагінації
+            for item in page_items:
                 txt = clean_xml_text(item.get("text", ""))
-                author = item.get("user", {}).get("username", "unknown")
+                author = (item.get("user") or {}).get("username", "unknown")
                 if txt:
                     comments.append({
                         "shortcode": sc,
@@ -274,21 +286,24 @@ def fetch_comments_by_shortcode(sc: str, L: instaloader.Instaloader, max_comment
                         "comment_text": txt
                     })
                 # Також збираємо дочірні відповіді на коментарі
-                for child in item.get("preview_child_comments", []):
+                for child in item.get("preview_child_comments", []) or []:
                     c_txt = clean_xml_text(child.get("text", ""))
-                    c_author = child.get("user", {}).get("username", "unknown")
+                    c_author = (child.get("user") or {}).get("username", "unknown")
                     if c_txt:
                         comments.append({
                             "shortcode": sc,
                             "author": c_author,
                             "comment_text": c_txt
                         })
-                if len(comments) >= max_comments:
-                    break
+            next_id = res.get("next_min_id")
+            if not next_id or not res.get("has_more_comments", True):
+                break
+            params["min_id"] = next_id
+            time.sleep(0.3)
     except Exception:
         pass
 
-    return comments
+    return comments[:max_comments]
 
 
 def fetch_post_comments(post, L: instaloader.Instaloader, max_comments: int = 50) -> list[dict]:
@@ -315,6 +330,8 @@ def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd
 
     print(f"\n[Коментарі] Починаємо збір коментарів для {len(df_posts)} публікацій...")
     new_comms = []
+    saved_upto = 0       # скільки елементів new_comms уже збережено в БД
+    posts_since_save = 0
     total_posts = len(df_posts)
 
     for idx, (_, row) in enumerate(df_posts.iterrows(), start=1):
@@ -337,9 +354,13 @@ def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd
             post_comms = fetch_comments_by_shortcode(sc, L, max_comments=50)
             if post_comms:
                 new_comms.extend(post_comms)
-                # Автозбереження кожні 15 коментарів
-                if len(new_comms) % 15 == 0:
-                    database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(new_comms))
+                posts_since_save += 1
+                # Автозбереження кожні 5 постів із коментарями (лише нові, ще не збережені)
+                if posts_since_save >= 5:
+                    ok, _ = database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(new_comms[saved_upto:]))
+                    if ok:
+                        saved_upto = len(new_comms)
+                    posts_since_save = 0
         except Exception:
             pass
 
@@ -350,7 +371,8 @@ def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd
 
     if new_comms:
         df_new_c = pd.DataFrame(new_comms)
-        database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), df_new_c)
+        if saved_upto < len(new_comms):
+            database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(new_comms[saved_upto:]))
         updated_comm = pd.concat([df_comm_existing, df_new_c], ignore_index=True)
         updated_comm = updated_comm.drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
         print(f"[OK] Успішно завантажено {len(new_comms)} коментарів та збережено в PostgreSQL!\n")
@@ -366,10 +388,18 @@ def get_username(link: str) -> str:
     match = re.search(r"instagram\.com/([A-Za-z0-9_.]+)", link)
     if match:
         username = match.group(1)
-        if username not in {"p", "reel", "tv", "stories", "explore"}:
+        if username not in {"p", "reel", "reels", "tv", "stories", "explore"}:
             return username
+        return ""  # посилання на пост/рілс, а не на профіль
     clean = link.lstrip("@").split("/")[0].split("?")[0].strip()
-    return clean
+    return clean if re.fullmatch(r"[A-Za-z0-9_.]{1,30}", clean) else ""
+
+
+def group_comments(df_comm: pd.DataFrame) -> dict:
+    """Один раз групує коментарі за shortcode (замість фільтрації DataFrame для кожного поста)."""
+    if df_comm is None or df_comm.empty:
+        return {}
+    return {str(k): g for k, g in df_comm.groupby(df_comm["shortcode"].astype(str), sort=False)}
 
 
 def clean_xml_text(val) -> str:
@@ -462,16 +492,14 @@ def print_posts_with_comments(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
     print("      СТРУКТУРОВАНИЙ ВИВІД: ПОСТИ ТА КОМЕНТАРІ ПІД НИМИ")
     print("=" * 65)
 
+    comm_by_post = group_comments(df_comm)
     for idx, (_, post_row) in enumerate(df_posts.iterrows(), start=1):
         sc = str(post_row.get("shortcode", "")).strip()
         likes = post_row.get("likes", 0)
         c_count = post_row.get("comments_count", 0)
         caption = clean_xml_text(post_row.get("post_caption", "") or "(Без тексту)")
 
-        post_comments = (
-            df_comm[df_comm["shortcode"].astype(str) == sc]
-            if df_comm is not None and not df_comm.empty else pd.DataFrame()
-        )
+        post_comments = comm_by_post.get(sc, pd.DataFrame())
 
         print(f"\n[ПОСТ #{idx}] Код: [{sc}] | Лайків: {likes} | Коментарів в Instagram: {c_count}")
         print(f"  Опис: {caption[:120]}..." if len(caption) > 120 else f"  Опис: {caption}")
@@ -543,6 +571,9 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
     3. Якщо Instagram недоступний або лімітований (офлайн / 401 / 429) — плавно використовує збережені дані з PostgreSQL.
     """
     username = get_username(url)
+    if not username:
+        print("[Помилка] Не вдалося визначити нікнейм. Введіть нікнейм або посилання на профіль (не на пост).")
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     print(f"\n[Перевірка] Перевіряємо наявність даних для @{username} у базі PostgreSQL...")
 
     # 1. Завантажуємо наявні дані з бази для порівняння
@@ -575,6 +606,26 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
     unchanged_posts_count = 0
     processed_count = 0
     consecutive_unchanged = 0
+    total_comments = 0
+    mobile_started = False
+    db_down = False
+
+    def flush_batch():
+        """Зберігає накопичене в БД і очищає буфери лише після успішного запису (без повторних записів)."""
+        nonlocal total_comments, db_down
+        if db_down or not (posts_to_upsert or new_comm_data):
+            return
+        ok, _ = database.save_to_postgres(
+            pd.DataFrame(new_prof_data),
+            pd.DataFrame(posts_to_upsert),
+            pd.DataFrame(new_comm_data)
+        )
+        if ok:
+            total_comments += len(new_comm_data)
+            posts_to_upsert.clear()
+            new_comm_data.clear()
+        else:
+            db_down = True  # не повторюємо невдалі спроби (кожна може чекати тайм-аут)
 
     try:
         L = get_instaloader_instance()
@@ -587,6 +638,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                 u_res = L.context.get_iphone_json(f"api/v1/users/{username}/usernameinfo/", {})
                 if u_res.get("status") == "ok":
                     u_data = u_res.get("user", {})
+                    mobile_started = True
                     user_pk = u_data.get("pk")
                     full_name = clean_xml_text(u_data.get("full_name", ""))
                     bio = clean_xml_text(u_data.get("biography", ""))
@@ -673,18 +725,14 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                                 extra=f"[{sc}] {status_label} 👍{likes} 💬{comm_cnt}"
                             )
 
-                            if len(posts_to_upsert) >= 5:
-                                database.save_to_postgres(
-                                    pd.DataFrame(new_prof_data),
-                                    pd.DataFrame(posts_to_upsert),
-                                    pd.DataFrame(new_comm_data)
-                                )
-
-                            # Автоматичний збір коментарів для кожного поста
-                            if comm_cnt > 0:
+                            # Коментарі збираємо лише для нових/змінених постів
+                            if comm_cnt > 0 and status_label != "Актуальний":
                                 comms = fetch_comments_by_shortcode(sc, L, max_comments=50)
                                 if comms:
                                     new_comm_data.extend(comms)
+
+                            if len(posts_to_upsert) >= 5:
+                                flush_batch()
 
                             time.sleep(0.3)
 
@@ -705,6 +753,10 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
 
                     mobile_synced = True
             except Exception:
+                # Якщо мобільний API вже віддав дані — не дублюємо їх резервним методом,
+                # а передаємо помилку нижче (там збережеться зібране та буде офлайн-режим)
+                if mobile_started:
+                    raise
                 mobile_synced = False
 
         # 2. Якщо мобільний API не був використаний (анонімний режим без cookies) — резервний Instaloader Profile
@@ -782,16 +834,12 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                     extra=f"[{sc}] {status_label} 👍{likes} 💬{comm_cnt}"
                 )
 
-                if len(posts_to_upsert) >= 5:
-                    database.save_to_postgres(
-                        pd.DataFrame(new_prof_data),
-                        pd.DataFrame(posts_to_upsert),
-                        pd.DataFrame(new_comm_data)
-                    )
-
                 fallback_comms = extract_public_comments_fallback(post)
                 if fallback_comms:
                     new_comm_data.extend(fallback_comms)
+
+                if len(posts_to_upsert) >= 5:
+                    flush_batch()
 
                 time.sleep(0.7)
 
@@ -817,12 +865,17 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
             print(f"\n[Увага] Не вдалося перевірити онлайн-оновлення в Instagram: {e}")
 
         # Зберігаємо все, що встигли зібрати до помилки
-        if posts_to_upsert or not pd.DataFrame(new_prof_data).empty:
+        if posts_to_upsert or new_comm_data or new_prof_data:
             database.save_to_postgres(
                 pd.DataFrame(new_prof_data),
                 pd.DataFrame(posts_to_upsert),
                 pd.DataFrame(new_comm_data)
             )
+
+        # Перечитуємо базу, щоб у офлайн-вибірку потрапило вже збережене під час цього запуску
+        fresh_prof, fresh_posts, fresh_comm = database.fetch_profile_from_db(username)
+        if not fresh_posts.empty:
+            db_prof, db_posts, db_comm = fresh_prof, fresh_posts, fresh_comm
 
         if not db_posts.empty:
             print(f"[БД] Працюємо в автономному режимі: використовуємо збережені дані з бази PostgreSQL ({len(db_posts)} постів).")
@@ -848,8 +901,8 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
         print(f"  • Існуючих публікацій оновлено (змінилися лайки/коментарі/опис): {updated_posts_count}")
     if unchanged_posts_count > 0:
         print(f"  • Без змін (вже актуальні в базі): {unchanged_posts_count}")
-    if new_comm_data:
-        print(f"  • Отримано коментарів через API: {len(new_comm_data)}")
+    if total_comments + len(new_comm_data) > 0:
+        print(f"  • Отримано коментарів: {total_comments + len(new_comm_data)}")
     if new_posts_count == 0 and updated_posts_count == 0 and processed_count > 0:
         print(f"  • Усі перевірені публікації ({processed_count} шт.) в базі даних повністю актуальні.")
 
@@ -986,7 +1039,7 @@ def load_demo_data():
         {"shortcode": "Post_2", "author": "oleh_coffee", "comment_text": "Крутий подарунок, теж беру участь! @marta_p"}
     ])
 
-    database.save_to_postgres(df_prof, df_posts, df_comm)
+    # Демо-дані тримаємо лише в пам'яті, щоб не засмічувати реальну базу фейковими записами
     return df_prof, df_posts, df_comm
 
 
@@ -1055,6 +1108,7 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
         if df_posts is None or df_posts.empty:
             doc.add_paragraph("Публікації відсутні.")
         else:
+            comm_by_post = group_comments(df_comm)
             for idx, r in enumerate(df_posts.to_dict("records"), start=1):
                 sc = str(r.get("shortcode", ""))
                 p = doc.add_paragraph()
@@ -1068,10 +1122,7 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
                 p.add_run("Текст допису:\n").bold = True
                 p.add_run(clean_xml_text(r.get("post_caption", "")) or "(Без тексту)")
 
-                post_comms = (
-                    df_comm[df_comm["shortcode"].astype(str) == sc]
-                    if df_comm is not None and not df_comm.empty else pd.DataFrame()
-                )
+                post_comms = comm_by_post.get(sc, pd.DataFrame())
                 c_head = doc.add_paragraph()
                 c_head.add_run(f"Коментарі до поста [{sc}] ({len(post_comms)} шт.):").bold = True
 

@@ -10,3 +10,7 @@ __pycache__/
 temp_report.docx
 instagram_session.json
 session-*
+
+# Завантажені фото/відео
+media/
+batch_progress.json

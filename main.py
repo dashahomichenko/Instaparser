@@ -3,6 +3,7 @@ import sys
 import re
 import json
 import time
+import random
 import getpass
 from datetime import datetime
 import pandas as pd
@@ -35,6 +36,145 @@ CURRENT_SESSION = {
     "username": None,
     "loader": None
 }
+
+
+# Скільки постів вважається "забагато" для одного запуску (потім питаємо підтвердження)
+LARGE_DOWNLOAD_THRESHOLD = 1000
+# Довга пауза кожні N оброблених постів, щоб Instagram не обривав з'єднання
+BATCH_PAUSE_EVERY = 200
+BATCH_PAUSE_SECONDS = (12, 25)
+
+# Скільки коментарів максимум збирати під одним постом (менше = швидше)
+MAX_COMMENTS_PER_POST = 50
+# Завантаження медіа: аватар і фото постів (прев'ю для відео) та, опційно, повні відео
+DOWNLOAD_MEDIA = False
+DOWNLOAD_VIDEOS = False
+MEDIA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media")
+MEDIA_MAX_SIDE = 640  # довша сторона зображення після стиснення, px
+# У пакетному режимі не ставимо запитань про "забагато постів"
+AUTO_CONFIRM_LARGE = False
+
+
+def _media_folder(username: str) -> str:
+    folder = os.path.join(MEDIA_DIR, re.sub(r"[^\w.-]", "", username or "unknown"))
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def media_path(username: str, name: str, ext: str = "jpg") -> str:
+    """Шлях до файлу медіа за угодою про імена: media/<username>/<name>.<ext> (без змін у БД)."""
+    return os.path.join(MEDIA_DIR, re.sub(r"[^\w.-]", "", username or "unknown"), f"{name}.{ext}")
+
+
+def download_image(url: str | None, dest: str) -> bool:
+    """Завантажує зображення, стискає до MEDIA_MAX_SIDE й зберігає як JPEG. Пропускає, якщо файл уже є."""
+    if not url:
+        return False
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        return True
+    try:
+        import requests
+        from io import BytesIO
+        r = requests.get(url, timeout=20)
+        if r.status_code != 200 or not r.content:
+            return False
+        try:
+            from PIL import Image
+            img = Image.open(BytesIO(r.content)).convert("RGB")
+            img.thumbnail((MEDIA_MAX_SIDE, MEDIA_MAX_SIDE))
+            img.save(dest, "JPEG", quality=82)
+        except Exception:
+            with open(dest, "wb") as f:
+                f.write(r.content)
+        return True
+    except Exception:
+        return False
+
+
+def download_file(url: str | None, dest: str) -> bool:
+    """Завантажує великий файл (відео) потоково."""
+    if not url:
+        return False
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        return True
+    try:
+        import requests
+        with requests.get(url, timeout=30, stream=True) as r:
+            if r.status_code != 200:
+                return False
+            with open(dest, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1 << 16):
+                    f.write(chunk)
+        return True
+    except Exception:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return False
+
+
+def _best_image_url(node: dict) -> str | None:
+    cands = ((node.get("image_versions2") or {}).get("candidates")) or []
+    return cands[0].get("url") if cands else None
+
+
+def save_post_media(username: str, sc: str, item: dict):
+    """Зберігає фото поста (для каруселі — перший кадр; для відео — обкладинку) і, за потреби, відео."""
+    folder = _media_folder(username)
+    node = item
+    if item.get("carousel_media"):
+        node = item["carousel_media"][0]
+    download_image(_best_image_url(node), os.path.join(folder, f"{sc}.jpg"))
+    if DOWNLOAD_VIDEOS:
+        vids = node.get("video_versions") or []
+        if vids:
+            download_file(vids[0].get("url"), os.path.join(folder, f"{sc}.mp4"))
+
+
+def save_avatar(username: str, u_data: dict):
+    url = ((u_data.get("hd_profile_pic_url_info") or {}).get("url")) or u_data.get("profile_pic_url")
+    download_image(url, os.path.join(_media_folder(username), "avatar.jpg"))
+
+
+def confirm_large_download(requested: int | None, available: int) -> int | None:
+    """
+    Якщо кількість постів до завантаження завелика — просить підтвердження.
+    'n' -> користувач вводить інше число. Повертає (можливо нове) max_posts; None = усі.
+    """
+    if AUTO_CONFIRM_LARGE:
+        return requested
+    while True:
+        target = min(requested, available) if requested else available
+        if target <= LARGE_DOWNLOAD_THRESHOLD:
+            return requested
+        print(f"\n[Увага] Кількість постів завелика: {target} (понад {LARGE_DOWNLOAD_THRESHOLD}). "
+              f"Це займе багато часу й може спричинити ліміти Instagram.")
+        ans = input(f"Продовжити й завантажити всі {target}? (y/n): ").strip().lower()
+        if ans in ("y", "yes", "т", "так", "д"):
+            return requested
+        new_val = input(f"Введіть іншу кількість постів (1-{available}, Enter = {LARGE_DOWNLOAD_THRESHOLD}): ").strip()
+        if not new_val:
+            return LARGE_DOWNLOAD_THRESHOLD
+        if new_val.isdigit() and int(new_val) > 0:
+            requested = int(new_val)
+        else:
+            print("[Помилка] Введіть додатне ціле число.")
+
+
+def iphone_json_with_retry(L, path: str, params: dict, attempts: int = 6):
+    """Запит до мобільного API з повторами та зростаючою паузою при тайм-аутах / тимчасових помилках."""
+    for i in range(attempts):
+        try:
+            return L.context.get_iphone_json(path, params)
+        except Exception as e:
+            msg = str(e).lower()
+            if i == attempts - 1 or "login" in msg and "required" in msg:
+                raise
+            wait = min(30 * (2 ** i), 600)
+            sys.stdout.write("\n")
+            print(f"[Мережа] Помилка запиту ({type(e).__name__}). Повтор {i + 1}/{attempts - 1} через {wait} с...")
+            time.sleep(wait)
 
 
 def load_cached_session(L: instaloader.Instaloader) -> bool:
@@ -84,6 +224,19 @@ def save_cached_session(L: instaloader.Instaloader, username: str | None = ""):
         pass
 
 
+class FastRateController(instaloader.RateController):
+    """
+    Стандартний RateController Instaloader дозволяє лише ~200 запитів 'iphone' за 30 хвилин
+    і мовчки засинає на десятки хвилин, щойно ліміт вичерпано. Наші власні паузи (BATCH_PAUSE_*),
+    повтори та обробка 429 уже захищають від блокувань, тож внутрішнє очікування для мобільного API вимикаємо.
+    """
+
+    def query_waittime(self, query_type, current_time, untracked_queries=False):
+        if query_type == "iphone":
+            return 0.0
+        return super().query_waittime(query_type, current_time, untracked_queries)
+
+
 def get_instaloader_instance() -> instaloader.Instaloader:
     """Повертає об'єкт Instaloader, зберігаючи авторизацію в оперативній пам'яті."""
     if CURRENT_SESSION["loader"] is None:
@@ -93,9 +246,12 @@ def get_instaloader_instance() -> instaloader.Instaloader:
             download_video_thumbnails=False,
             save_metadata=False,
             quiet=True,
-            max_connection_attempts=1
+            max_connection_attempts=1,
+            rate_controller=lambda ctx: FastRateController(ctx)
         )
         loader.context.max_connection_attempts = 1
+        # Короткий тайм-аут (за замовчуванням 300 с): повтори робить iphone_json_with_retry
+        loader.context.request_timeout = 30.0
         # Запобігаємо нескінченному зависанню [retrying; skip with ^C] при блокуваннях 401 / 429
         loader.context.fatal_status_codes = [400, 401, 403, 429]
         load_cached_session(loader)
@@ -653,13 +809,19 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                         "posts_count": total_media,
                         "profile_url": f"https://www.instagram.com/{username}/"
                     })
+                    if DOWNLOAD_MEDIA:
+                        save_avatar(username, u_data)
 
-                    target_total = max_posts if max_posts is not None else total_media
+                    max_posts = confirm_large_download(max_posts, total_media)
+                    target_total = min(max_posts, total_media) if max_posts is not None else total_media
+                    # Раннє завершення ("10 незмінених поспіль") доречне лише якщо база вже майже повна,
+                    # інакше перервана раніше загрузка ніколи б не дозавантажилась
+                    db_complete = len(existing_posts_map) >= 0.98 * total_media
                     max_id = None
 
                     while True:
                         feed_params = {"max_id": max_id} if max_id else {}
-                        feed = L.context.get_iphone_json(f"api/v1/feed/user/{user_pk}/", feed_params)
+                        feed = iphone_json_with_retry(L, f"api/v1/feed/user/{user_pk}/", feed_params)
                         items = feed.get("items", [])
                         if not items:
                             break
@@ -725,26 +887,38 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                                 extra=f"[{sc}] {status_label} 👍{likes} 💬{comm_cnt}"
                             )
 
+                            if DOWNLOAD_MEDIA:
+                                save_post_media(username, sc, it)
+
                             # Коментарі збираємо лише для нових/змінених постів
                             if comm_cnt > 0 and status_label != "Актуальний":
-                                comms = fetch_comments_by_shortcode(sc, L, max_comments=50)
+                                comms = fetch_comments_by_shortcode(sc, L, max_comments=MAX_COMMENTS_PER_POST)
                                 if comms:
                                     new_comm_data.extend(comms)
 
                             if len(posts_to_upsert) >= 5:
                                 flush_batch()
 
-                            time.sleep(0.3)
+                            # Затримка лише після реального запиту коментарів; пости з стрічки приходять пачкою
+                            if comm_cnt > 0 and status_label != "Актуальний":
+                                time.sleep(random.uniform(0.3, 0.7))
+
+                            if processed_count % BATCH_PAUSE_EVERY == 0:
+                                flush_batch()
+                                pause = random.randint(*BATCH_PAUSE_SECONDS)
+                                sys.stdout.write("\n")
+                                print(f"[Пауза] Оброблено {processed_count} постів. Відпочиваємо {pause} с, щоб не отримати ліміт...")
+                                time.sleep(pause)
 
                             if max_posts is not None and processed_count >= max_posts:
                                 break
 
-                            if max_posts is None and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
+                            if max_posts is None and not DOWNLOAD_MEDIA and db_complete and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
                                 break
 
                         if max_posts is not None and processed_count >= max_posts:
                             break
-                        if max_posts is None and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
+                        if max_posts is None and not DOWNLOAD_MEDIA and db_complete and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
                             break
 
                         max_id = feed.get("next_max_id")
@@ -776,6 +950,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                 "profile_url": f"https://www.instagram.com/{profile.username}/"
             })
 
+            max_posts = confirm_large_download(max_posts, total_media)
             target_total = max_posts if max_posts is not None else total_media
 
             for post in profile.get_posts():
@@ -1043,24 +1218,52 @@ def load_demo_data():
     return df_prof, df_posts, df_comm
 
 
-def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame):
+def make_export_stem(df_prof) -> str:
+    """Унікальна основа імені файлу: нікнейм + дата й час (щоб файли не перезаписувались)."""
+    from datetime import datetime
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    user = ""
+    try:
+        if df_prof is not None and not df_prof.empty:
+            user = re.sub(r"[^\w.-]", "", str(df_prof.iloc[0].get("username", "")))
+    except Exception:
+        pass
+    return f"{user}_{stamp}" if user else stamp
+
+
+def _add_picture(doc, path: str, width_cm: float):
+    """Вставляє зображення у Word, якщо файл існує (помилки вставки не зупиняють експорт)."""
+    from docx.shared import Cm
+    if path and os.path.exists(path):
+        try:
+            doc.add_picture(path, width=Cm(width_cm))
+        except Exception:
+            pass
+
+
+def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame,
+                fmt: str | None = None, folder: str | None = None):
     """
     Експорт у Excel (.xlsx з 3 аркушами), CSV, Word (.docx) або PDF (.pdf),
     де коментарі йдуть безпосередньо під своїм постом.
+    Якщо fmt і folder передані (пакетний режим) — запитань не ставить.
     """
-    print("\n--- ОБЕРІТЬ ФОРМАТ ЕКСПОРТУ ---")
-    print("1 - Таблиця Excel (.xlsx) та CSV")
-    print("2 - Документ Word (.docx) з коментарями під кожним постом")
-    print("3 - Документ PDF (.pdf)")
-    fmt = input("Ваш вибір (1, 2 або 3): ").strip()
+    if fmt is None:
+        print("\n--- ОБЕРІТЬ ФОРМАТ ЕКСПОРТУ ---")
+        print("1 - Таблиця Excel (.xlsx) та CSV")
+        print("2 - Документ Word (.docx) з коментарями під кожним постом (+ фото, якщо завантажені)")
+        print("3 - Документ PDF (.pdf)")
+        fmt = input("Ваш вибір (1, 2 або 3): ").strip()
 
-    folder = input("Введіть шлях до теки (Enter = поточна тека): ").strip().strip('"')
+    if folder is None:
+        folder = input("Введіть шлях до теки (Enter = поточна тека): ").strip().strip('"')
     if not folder:
         folder = "."
     os.makedirs(folder, exist_ok=True)
+    stem = make_export_stem(df_prof)
 
     if fmt == "1":
-        excel_path = os.path.join(folder, "instagram_data.xlsx")
+        excel_path = os.path.join(folder, f"instagram_data_{stem}.xlsx")
         with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
             (df_prof if df_prof is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Профіль")
             (df_posts if df_posts is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Пости")
@@ -1073,13 +1276,13 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
                     col_letter = col[0].column_letter
                     worksheet.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 70)
 
-        (df_prof if df_prof is not None else pd.DataFrame()).to_csv(os.path.join(folder, "profiles.csv"), index=False, encoding="utf-8-sig")
-        (df_posts if df_posts is not None else pd.DataFrame()).to_csv(os.path.join(folder, "posts.csv"), index=False, encoding="utf-8-sig")
-        (df_comm if df_comm is not None else pd.DataFrame()).to_csv(os.path.join(folder, "comments.csv"), index=False, encoding="utf-8-sig")
+        (df_prof if df_prof is not None else pd.DataFrame()).to_csv(os.path.join(folder, f"profiles_{stem}.csv"), index=False, encoding="utf-8-sig")
+        (df_posts if df_posts is not None else pd.DataFrame()).to_csv(os.path.join(folder, f"posts_{stem}.csv"), index=False, encoding="utf-8-sig")
+        (df_comm if df_comm is not None else pd.DataFrame()).to_csv(os.path.join(folder, f"comments_{stem}.csv"), index=False, encoding="utf-8-sig")
         print(f"[OK] Таблиці збережено у теку: {os.path.abspath(folder)}")
 
     elif fmt in ("2", "3"):
-        docx_path = os.path.join(folder, "instagram_report.docx")
+        docx_path = os.path.join(folder, f"instagram_report_{stem}.docx")
         doc = Document()
 
         title = doc.add_heading("Звіт зі збору текстових даних з Instagram", level=0)
@@ -1091,6 +1294,7 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
             doc.add_paragraph("Дані профілю відсутні.")
         else:
             for _, r in df_prof.iterrows():
+                _add_picture(doc, media_path(str(r.get("username", "")), "avatar"), 3.0)
                 p = doc.add_paragraph()
                 p.add_run("Нікнейм: ").bold = True
                 p.add_run(f"@{r.get('username', '')} ({clean_xml_text(r.get('full_name', ''))})\n")
@@ -1111,6 +1315,7 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
             comm_by_post = group_comments(df_comm)
             for idx, r in enumerate(df_posts.to_dict("records"), start=1):
                 sc = str(r.get("shortcode", ""))
+                post_user = str(r.get("username", "") or (df_prof.iloc[0].get("username", "") if df_prof is not None and not df_prof.empty else ""))
                 p = doc.add_paragraph()
                 head_run = p.add_run(
                     f"Пост #{idx} [{sc}] — Лайків: {r.get('likes', 0)} | Коментарів у пості: {r.get('comments_count', 0)}\n"
@@ -1121,6 +1326,9 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
                 p.add_run(f"{r.get('post_url', '')}\n")
                 p.add_run("Текст допису:\n").bold = True
                 p.add_run(clean_xml_text(r.get("post_caption", "")) or "(Без тексту)")
+                _add_picture(doc, media_path(post_user, sc), 8.0)
+                if os.path.exists(media_path(post_user, sc, "mp4")):
+                    doc.add_paragraph(f"Відео збережено окремо: {os.path.abspath(media_path(post_user, sc, 'mp4'))}")
 
                 post_comms = comm_by_post.get(sc, pd.DataFrame())
                 c_head = doc.add_paragraph()
@@ -1139,13 +1347,133 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
         if fmt == "2":
             print(f"[OK] Word-файл збережено: {os.path.abspath(docx_path)}")
         else:
-            pdf_path = os.path.join(folder, "instagram_report.pdf")
+            pdf_path = os.path.join(folder, f"instagram_report_{stem}.pdf")
             try:
                 from docx2pdf import convert
                 convert(docx_path, pdf_path)
                 print(f"[OK] PDF-файл збережено: {os.path.abspath(pdf_path)}")
             except Exception as e:
                 print(f"[Увага] Не вдалося конвертувати у PDF ({e}). Збережено Word: {os.path.abspath(docx_path)}")
+
+
+BATCH_PROGRESS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "batch_progress.json")
+
+
+def _ask_yes_no(question: str, default: bool = False) -> bool:
+    hint = "Y/n" if default else "y/N"
+    ans = input(f"{question} ({hint}): ").strip().lower()
+    if not ans:
+        return default
+    return ans in ("y", "yes", "т", "так", "д", "1")
+
+
+def configure_collection_settings():
+    """Запитує налаштування швидкості та медіа (діють для всіх наступних збірок)."""
+    global MAX_COMMENTS_PER_POST, DOWNLOAD_MEDIA, DOWNLOAD_VIDEOS
+    print("\n--- НАЛАШТУВАННЯ ЗБОРУ ---")
+    val = input(f"Максимум коментарів під одним постом (зараз {MAX_COMMENTS_PER_POST}, Enter = без змін, менше = швидше): ").strip()
+    if val.isdigit() and int(val) > 0:
+        MAX_COMMENTS_PER_POST = int(val)
+    DOWNLOAD_MEDIA = _ask_yes_no("Завантажувати аватар і фото постів (для відео — обкладинка)?", DOWNLOAD_MEDIA)
+    DOWNLOAD_VIDEOS = _ask_yes_no("Завантажувати ще й повні відео (великі файли, значно довше)?", DOWNLOAD_VIDEOS) if DOWNLOAD_MEDIA else False
+    print(f"[OK] Коментарів на пост: {MAX_COMMENTS_PER_POST} | Фото: {'так' if DOWNLOAD_MEDIA else 'ні'} | Відео: {'так' if DOWNLOAD_VIDEOS else 'ні'}")
+
+
+def _load_batch_progress() -> dict:
+    try:
+        with open(BATCH_PROGRESS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_batch_progress(progress: dict):
+    try:
+        with open(BATCH_PROGRESS_FILE, "w", encoding="utf-8") as f:
+            json.dump(progress, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def run_batch_mode():
+    """
+    Пакетний режим: список акаунтів обробляється по черзі без запитань,
+    прогрес зберігається (після збою можна продовжити), кожен акаунт експортується окремо.
+    """
+    global AUTO_CONFIRM_LARGE
+    print("\n=== ПАКЕТНИЙ РЕЖИМ (кілька акаунтів) ===")
+    src = input("Введіть нікнейми/посилання через кому або шлях до .txt файлу (по одному в рядку): ").strip().strip('"')
+    raw = ""
+    if src and os.path.isfile(src):
+        with open(src, "r", encoding="utf-8-sig") as f:
+            raw = f.read()
+    else:
+        raw = src
+    usernames = []
+    for token in re.split(r"[,\s;]+", raw):
+        u = get_username(token.strip()) if token.strip() else ""
+        if u and u not in usernames:
+            usernames.append(u)
+    if not usernames:
+        print("[Помилка] Не знайдено жодного нікнейму.")
+        return
+
+    limit_str = input("Скільки останніх постів брати з кожного акаунту? (Enter = усі): ").strip()
+    max_posts = int(limit_str) if limit_str.isdigit() and int(limit_str) > 0 else None
+    configure_collection_settings()
+
+    print("\nФормат експорту для кожного акаунту: 1 - Excel+CSV, 2 - Word, 3 - PDF, 0 - не експортувати (лише в базу)")
+    fmt = input("Ваш вибір (0-3, Enter = 2): ").strip() or "2"
+    folder = "."
+    if fmt in ("1", "2", "3"):
+        folder = input("Тека для файлів (Enter = поточна): ").strip().strip('"') or "."
+
+    progress = _load_batch_progress()
+    done = set(progress.get("done", []))
+    todo = [u for u in usernames if u not in done]
+    if len(todo) < len(usernames):
+        if _ask_yes_no(f"{len(usernames) - len(todo)} акаунтів вже оброблено раніше. Пропустити їх?", True):
+            pass
+        else:
+            todo = list(usernames)
+
+    print(f"\n[Пакет] Акаунтів у черзі: {len(todo)}")
+    AUTO_CONFIRM_LARGE = True
+    failed = []
+    started = time.time()
+    try:
+        for n, u in enumerate(todo, start=1):
+            print(f"\n=========== [{n}/{len(todo)}] @{u} ===========")
+            t0 = time.time()
+            try:
+                df_p, df_ps, df_c = get_or_sync_profile(u, max_posts=max_posts)
+                if df_ps is None or df_ps.empty:
+                    raise RuntimeError("не отримано жодного поста")
+                if fmt in ("1", "2", "3"):
+                    export_data(df_p, df_ps, df_c, fmt=fmt, folder=folder)
+                done.add(u)
+                progress["done"] = sorted(done)
+                _save_batch_progress(progress)
+                print(f"[Пакет] @{u} готово за {int((time.time() - t0) // 60)} хв {int((time.time() - t0) % 60)} с: "
+                      f"постів {len(df_ps)}, коментарів {0 if df_c is None else len(df_c)}")
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                failed.append(u)
+                print(f"[Пакет] @{u} пропущено через помилку: {e}")
+            if n < len(todo):
+                pause = random.randint(15, 30)
+                print(f"[Пауза] Між акаунтами {pause} с...")
+                time.sleep(pause)
+    except KeyboardInterrupt:
+        print("\n[Пакет] Зупинено користувачем. Прогрес збережено — під час наступного запуску можна продовжити.")
+    finally:
+        AUTO_CONFIRM_LARGE = False
+
+    total_min = int((time.time() - started) // 60)
+    print(f"\n[Пакет] Завершено за {total_min} хв. Успішно: {len(done & set(usernames))}/{len(usernames)}.")
+    if failed:
+        print(f"[Пакет] З помилкою: {', '.join('@' + f for f in failed)} — запустіть пакет ще раз, щоб повторити лише їх.")
 
 
 def main():
@@ -1170,18 +1498,24 @@ def main():
         print("1 - Ввести посилання на профіль Instagram (парсинг постів та коментарів)")
         print("2 - Авторизація через cookies (sessionid) або файл сесії [перед збором даних]")
         print("3 - Завантажити готові тестові дані (без очікування)")
-        start_choice = input("Ваш вибір (1-3): ").strip()
+        print("4 - Пакетний режим: кілька акаунтів по черзі")
+        print("5 - Налаштування збору (ліміт коментарів, фото/відео)")
+        start_choice = input("Ваш вибір (1-5): ").strip()
 
         if start_choice == "1":
             df_prof, df_posts, df_comm = ask_and_get_profile()
             break
+        elif start_choice == "4":
+            run_batch_mode()
+        elif start_choice == "5":
+            configure_collection_settings()
         elif start_choice == "2":
             login_via_cookie()
         elif start_choice == "3":
             df_prof, df_posts, df_comm = load_demo_data()
             break
         else:
-            print("Будь ласка, оберіть 1, 2 або 3.")
+            print("Будь ласка, оберіть число від 1 до 5.")
 
     while True:
         p_len = len(df_prof) if df_prof is not None else 0
@@ -1200,11 +1534,17 @@ def main():
         print("6 - Зібрати інший профіль (з автоматичною перевіркою БД)")
         print("7 - Імпортувати коментарі з файлу (CSV / Excel / JSON) без входу в акаунт")
         print("8 - Авторизація через cookies (sessionid) або файл сесії [опціонально]")
+        print("9 - Пакетний режим: кілька акаунтів по черзі")
+        print("10 - Налаштування збору (ліміт коментарів, фото/відео)")
         print("0 - Вихід")
 
-        choice = input("Оберіть дію (0-8): ").strip()
+        choice = input("Оберіть дію (0-10): ").strip()
 
-        if choice == "1":
+        if choice == "9":
+            run_batch_mode()
+        elif choice == "10":
+            configure_collection_settings()
+        elif choice == "1":
             print("\n--- ТАБЛИЦЯ КОМЕНТАРІВ ---")
             if df_comm is None or df_comm.empty:
                 print("\n[Коментарів у пам'яті поки немає].")

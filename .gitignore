@@ -14,3 +14,6 @@ session-*
 # Завантажені фото/відео
 media/
 batch_progress.json
+
+# Браузерний профіль Threads (містить вхід в акаунт!)
+threads_browser_profile/

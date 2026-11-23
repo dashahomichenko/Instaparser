@@ -8,6 +8,8 @@ Profile & Post Parsing: Extracts profile metadata (username, full name, bio, fol
 
 Comments Collection & File Import: Fetches available public comments or imports pre-collected comments from .csv, .xlsx, or .json files without requiring an Instagram login.
 
+Threads Support: Collects the text of a Threads profile (bio), its posts and the replies under them, in the same tables and export formats as Instagram. It runs a real browser (Playwright with the installed Microsoft Edge or Google Chrome) and reads the data the page loads, so no Threads API key is needed. Without logging in, Threads shows only the latest few posts; for a full collection choose "Threads login" in the menu, sign in once in the opened browser window (your password is never seen by the program) and the session is kept in the threads_browser_profile/ folder (keep it private, it is git-ignored). Threads data is stored in separate tables (threads_profiles, threads_posts, threads_comments); photos and videos are not downloaded for Threads. Paste a threads.com / threads.net profile link, or a bare username and pick the platform.
+
 Multi-Format Export: Exports structured data into Word (.docx), PDF (.pdf), Excel (.xlsx with 3 separate sheets), and CSV (.csv) into any chosen folder.
 
 PostgreSQL Integration (Optional): Automatically saves profiles, posts, and comments tables to a PostgreSQL Docker container on port 5433.
@@ -20,7 +22,7 @@ Make sure you have Python 3.12 installed on your computer.
 
 Open your terminal (Command Prompt, PowerShell, or VS Code Terminal) and install the required libraries using the following command:
 
-py -3.12 -m pip install pandas instaloader sqlalchemy psycopg2-binary openpyxl python-docx docx2pdf
+py -3.12 -m pip install pandas instaloader sqlalchemy psycopg2-binary openpyxl python-docx docx2pdf playwright
 
 
 2. Database Setup (PostgreSQL in Docker)

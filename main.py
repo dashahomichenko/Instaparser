@@ -24,6 +24,7 @@ if hasattr(sys.stderr, "reconfigure"):
         pass
 
 import database
+import threads_parser
 
 # Кешування сесії Instagram на диску для автоматичного входу без повторного введення
 SESSION_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instagram_session.json")
@@ -549,6 +550,41 @@ def get_username(link: str) -> str:
         return ""  # посилання на пост/рілс, а не на профіль
     clean = link.lstrip("@").split("/")[0].split("?")[0].strip()
     return clean if re.fullmatch(r"[A-Za-z0-9_.]{1,30}", clean) else ""
+
+
+def _is_threads_profile(df_prof) -> bool:
+    """Чи належать таблиці в пам'яті Threads (визначаємо за посиланням на профіль)."""
+    try:
+        return df_prof is not None and not df_prof.empty and "threads." in str(df_prof.iloc[0].get("profile_url", "")).lower()
+    except Exception:
+        return False
+
+
+def platform_label(df_prof) -> str:
+    return "Threads" if _is_threads_profile(df_prof) else "Instagram"
+
+
+def parse_profile_input(text: str):
+    """Визначає платформу за посиланням. Для нікнейму без посилання повертає (None, нікнейм)."""
+    low = (text or "").strip().lower()
+    if "threads.net" in low or "threads.com" in low:
+        return "threads", threads_parser.parse_threads_username(text)
+    if "instagram.com" in low:
+        return "instagram", get_username(text)
+    return None, get_username(text)
+
+
+def ask_platform() -> str:
+    ans = input("Платформа: 1 - Instagram, 2 - Threads (Enter = Instagram): ").strip().lower()
+    return "threads" if ans in ("2", "t", "threads", "тредс") else "instagram"
+
+
+def collect_profile(platform: str, target: str, max_posts: int | None):
+    """Запускає збір для обраної платформи. Повертає (df_профіль, df_пости, df_коментарі)."""
+    if platform == "threads":
+        return threads_parser.get_or_sync_threads_profile(
+            target, max_posts=max_posts, max_comments=MAX_COMMENTS_PER_POST, progress=render_progress_bar)
+    return get_or_sync_profile(target, max_posts=max_posts)
 
 
 def group_comments(df_comm: pd.DataFrame) -> dict:
@@ -1102,13 +1138,17 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
 
 def ask_and_get_profile():
     """Запитує посилання на профіль та автоматично отримує або синхронізує дані з БД."""
-    url = input("Введіть посилання або нікнейм профілю Instagram: ").strip()
+    url = input("Введіть посилання або нікнейм профілю (Instagram або Threads): ").strip()
+    platform, _ = parse_profile_input(url)
+    if platform is None:
+        platform = ask_platform()
     limit_str = input("Скільки постів потрібно? (Натисніть Enter, щоб зібрати ВСІ доступні): ").strip()
     max_posts = int(limit_str) if limit_str.isdigit() and int(limit_str) > 0 else None
-    return get_or_sync_profile(url, max_posts=max_posts)
+    return collect_profile(platform, url, max_posts)
 
 
-def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing: pd.DataFrame) -> pd.DataFrame:
+def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing: pd.DataFrame,
+                              platform: str = "instagram") -> pd.DataFrame:
     """Імпортує коментарі з файлу CSV, Excel (.xlsx) або JSON без потреби входити в Instagram."""
     print("\n--- ІМПОРТ КОМЕНТАРІВ ІЗ ФАЙЛУ ---")
     file_path = input("Введіть шлях до файлу (.csv, .xlsx або .json): ").strip().strip('"')
@@ -1167,7 +1207,7 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
         for col in ("shortcode", "author", "comment_text"):
             clean_imported[col] = clean_imported[col].apply(clean_xml_text)
 
-        database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), clean_imported)
+        database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), clean_imported, platform=platform)
 
         updated_comm = pd.concat([df_comm_existing, clean_imported], ignore_index=True)
         updated_comm = updated_comm.drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
@@ -1261,9 +1301,12 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
         folder = "."
     os.makedirs(folder, exist_ok=True)
     stem = make_export_stem(df_prof)
+    platform = platform_label(df_prof)
+    prefix = platform.lower()
+    is_threads = platform == "Threads"  # фото/відео для Threads не завантажуються
 
     if fmt == "1":
-        excel_path = os.path.join(folder, f"instagram_data_{stem}.xlsx")
+        excel_path = os.path.join(folder, f"{prefix}_data_{stem}.xlsx")
         with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
             (df_prof if df_prof is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Профіль")
             (df_posts if df_posts is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Пости")
@@ -1282,10 +1325,10 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
         print(f"[OK] Таблиці збережено у теку: {os.path.abspath(folder)}")
 
     elif fmt in ("2", "3"):
-        docx_path = os.path.join(folder, f"instagram_report_{stem}.docx")
+        docx_path = os.path.join(folder, f"{prefix}_report_{stem}.docx")
         doc = Document()
 
-        title = doc.add_heading("Звіт зі збору текстових даних з Instagram", level=0)
+        title = doc.add_heading(f"Звіт зі збору текстових даних з {platform}", level=0)
         title.runs[0].font.color.rgb = RGBColor(30, 58, 138)
 
         # 1. Дані профілю
@@ -1294,7 +1337,8 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
             doc.add_paragraph("Дані профілю відсутні.")
         else:
             for _, r in df_prof.iterrows():
-                _add_picture(doc, media_path(str(r.get("username", "")), "avatar"), 3.0)
+                if not is_threads:
+                    _add_picture(doc, media_path(str(r.get("username", "")), "avatar"), 3.0)
                 p = doc.add_paragraph()
                 p.add_run("Нікнейм: ").bold = True
                 p.add_run(f"@{r.get('username', '')} ({clean_xml_text(r.get('full_name', ''))})\n")
@@ -1326,8 +1370,9 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
                 p.add_run(f"{r.get('post_url', '')}\n")
                 p.add_run("Текст допису:\n").bold = True
                 p.add_run(clean_xml_text(r.get("post_caption", "")) or "(Без тексту)")
-                _add_picture(doc, media_path(post_user, sc), 8.0)
-                if os.path.exists(media_path(post_user, sc, "mp4")):
+                if not is_threads:
+                    _add_picture(doc, media_path(post_user, sc), 8.0)
+                if not is_threads and os.path.exists(media_path(post_user, sc, "mp4")):
                     doc.add_paragraph(f"Відео збережено окремо: {os.path.abspath(media_path(post_user, sc, 'mp4'))}")
 
                 post_comms = comm_by_post.get(sc, pd.DataFrame())
@@ -1347,7 +1392,7 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
         if fmt == "2":
             print(f"[OK] Word-файл збережено: {os.path.abspath(docx_path)}")
         else:
-            pdf_path = os.path.join(folder, f"instagram_report_{stem}.pdf")
+            pdf_path = os.path.join(folder, f"{prefix}_report_{stem}.pdf")
             try:
                 from docx2pdf import convert
                 convert(docx_path, pdf_path)
@@ -1409,12 +1454,18 @@ def run_batch_mode():
             raw = f.read()
     else:
         raw = src
-    usernames = []
-    for token in re.split(r"[,\s;]+", raw):
-        u = get_username(token.strip()) if token.strip() else ""
-        if u and u not in usernames:
-            usernames.append(u)
-    if not usernames:
+    tokens = [t.strip() for t in re.split(r"[,\s;]+", raw) if t.strip()]
+    default_platform = None
+    if any(parse_profile_input(t)[0] is None for t in tokens):
+        print("Для нікнеймів без посилання потрібно вказати платформу.")
+        default_platform = ask_platform()
+    accounts = []  # (платформа, нікнейм)
+    for token in tokens:
+        platform, u = parse_profile_input(token)
+        platform = platform or default_platform
+        if u and (platform, u) not in accounts:
+            accounts.append((platform, u))
+    if not accounts:
         print("[Помилка] Не знайдено жодного нікнейму.")
         return
 
@@ -1430,37 +1481,46 @@ def run_batch_mode():
 
     progress = _load_batch_progress()
     done = set(progress.get("done", []))
-    todo = [u for u in usernames if u not in done]
-    if len(todo) < len(usernames):
-        if _ask_yes_no(f"{len(usernames) - len(todo)} акаунтів вже оброблено раніше. Пропустити їх?", True):
+
+    def _key(acc):
+        # Instagram зберігається як раніше (просто нікнейм) — старий прогрес лишається чинним
+        return acc[1] if acc[0] == "instagram" else f"{acc[0]}:{acc[1]}"
+
+    def _name(acc):
+        return f"@{acc[1]}" + (" (Threads)" if acc[0] == "threads" else "")
+
+    todo = [a for a in accounts if _key(a) not in done]
+    if len(todo) < len(accounts):
+        if _ask_yes_no(f"{len(accounts) - len(todo)} акаунтів вже оброблено раніше. Пропустити їх?", True):
             pass
         else:
-            todo = list(usernames)
+            todo = list(accounts)
 
     print(f"\n[Пакет] Акаунтів у черзі: {len(todo)}")
     AUTO_CONFIRM_LARGE = True
     failed = []
     started = time.time()
     try:
-        for n, u in enumerate(todo, start=1):
-            print(f"\n=========== [{n}/{len(todo)}] @{u} ===========")
+        for n, acc in enumerate(todo, start=1):
+            u = _name(acc)
+            print(f"\n=========== [{n}/{len(todo)}] {u} ===========")
             t0 = time.time()
             try:
-                df_p, df_ps, df_c = get_or_sync_profile(u, max_posts=max_posts)
+                df_p, df_ps, df_c = collect_profile(acc[0], acc[1], max_posts)
                 if df_ps is None or df_ps.empty:
                     raise RuntimeError("не отримано жодного поста")
                 if fmt in ("1", "2", "3"):
                     export_data(df_p, df_ps, df_c, fmt=fmt, folder=folder)
-                done.add(u)
+                done.add(_key(acc))
                 progress["done"] = sorted(done)
                 _save_batch_progress(progress)
-                print(f"[Пакет] @{u} готово за {int((time.time() - t0) // 60)} хв {int((time.time() - t0) % 60)} с: "
+                print(f"[Пакет] {u} готово за {int((time.time() - t0) // 60)} хв {int((time.time() - t0) % 60)} с: "
                       f"постів {len(df_ps)}, коментарів {0 if df_c is None else len(df_c)}")
             except KeyboardInterrupt:
                 raise
             except Exception as e:
                 failed.append(u)
-                print(f"[Пакет] @{u} пропущено через помилку: {e}")
+                print(f"[Пакет] {u} пропущено через помилку: {e}")
             if n < len(todo):
                 pause = random.randint(15, 30)
                 print(f"[Пауза] Між акаунтами {pause} с...")
@@ -1471,13 +1531,13 @@ def run_batch_mode():
         AUTO_CONFIRM_LARGE = False
 
     total_min = int((time.time() - started) // 60)
-    print(f"\n[Пакет] Завершено за {total_min} хв. Успішно: {len(done & set(usernames))}/{len(usernames)}.")
+    print(f"\n[Пакет] Завершено за {total_min} хв. Успішно: {len(done & {_key(a) for a in accounts})}/{len(accounts)}.")
     if failed:
-        print(f"[Пакет] З помилкою: {', '.join('@' + f for f in failed)} — запустіть пакет ще раз, щоб повторити лише їх.")
+        print(f"[Пакет] З помилкою: {', '.join(failed)} — запустіть пакет ще раз, щоб повторити лише їх.")
 
 
 def main():
-    print("=== КОНСОЛЬНИЙ ПАРСЕР INSTAGRAM ===")
+    print("=== КОНСОЛЬНИЙ ПАРСЕР INSTAGRAM / THREADS ===")
 
     # Перевірка наявності підключення до Docker
     db_stats = database.get_db_stats()
@@ -1495,12 +1555,13 @@ def main():
         auth_status = f"🟢 Авторизовано (@{CURRENT_SESSION['username']})" if CURRENT_SESSION.get("logged_in") else "⚪ Анонімно (без cookies)"
         print("\nЯк почати роботу?")
         print(f"Поточний статус Instagram: {auth_status}")
-        print("1 - Ввести посилання на профіль Instagram (парсинг постів та коментарів)")
+        print("1 - Ввести посилання на профіль Instagram або Threads (парсинг постів та коментарів)")
         print("2 - Авторизація через cookies (sessionid) або файл сесії [перед збором даних]")
         print("3 - Завантажити готові тестові дані (без очікування)")
         print("4 - Пакетний режим: кілька акаунтів по черзі")
         print("5 - Налаштування збору (ліміт коментарів, фото/відео)")
-        start_choice = input("Ваш вибір (1-5): ").strip()
+        print("6 - Вхід у Threads (відкриє вікно браузера) [потрібен для повного збору Threads]")
+        start_choice = input("Ваш вибір (1-6): ").strip()
 
         if start_choice == "1":
             df_prof, df_posts, df_comm = ask_and_get_profile()
@@ -1509,13 +1570,15 @@ def main():
             run_batch_mode()
         elif start_choice == "5":
             configure_collection_settings()
+        elif start_choice == "6":
+            threads_parser.login_threads_via_browser()
         elif start_choice == "2":
             login_via_cookie()
         elif start_choice == "3":
             df_prof, df_posts, df_comm = load_demo_data()
             break
         else:
-            print("Будь ласка, оберіть число від 1 до 5.")
+            print("Будь ласка, оберіть число від 1 до 6.")
 
     while True:
         p_len = len(df_prof) if df_prof is not None else 0
@@ -1536,11 +1599,14 @@ def main():
         print("8 - Авторизація через cookies (sessionid) або файл сесії [опціонально]")
         print("9 - Пакетний режим: кілька акаунтів по черзі")
         print("10 - Налаштування збору (ліміт коментарів, фото/відео)")
+        print("11 - Вхід у Threads (відкриє вікно браузера)")
         print("0 - Вихід")
 
-        choice = input("Оберіть дію (0-10): ").strip()
+        choice = input("Оберіть дію (0-11): ").strip()
 
-        if choice == "9":
+        if choice == "11":
+            threads_parser.login_threads_via_browser()
+        elif choice == "9":
             run_batch_mode()
         elif choice == "10":
             configure_collection_settings()
@@ -1548,7 +1614,10 @@ def main():
             print("\n--- ТАБЛИЦЯ КОМЕНТАРІВ ---")
             if df_comm is None or df_comm.empty:
                 print("\n[Коментарів у пам'яті поки немає].")
-                if CURRENT_SESSION.get("logged_in") and df_posts is not None and not df_posts.empty:
+                if _is_threads_profile(df_prof):
+                    print("Для Threads відповіді збираються разом із постами: під цими постами відповідей немає "
+                          "або їх не вдалося отримати (без входу Threads віддає не все).\n")
+                elif CURRENT_SESSION.get("logged_in") and df_posts is not None and not df_posts.empty:
                     ask_c = input("Бажаєте зараз завантажити коментарі для відкритих постів через підключену сесію? (y/n): ").strip().lower()
                     if ask_c in ("y", "yes", "так", "т", "1"):
                         df_comm = sync_comments_for_current_posts(df_posts, df_comm)
@@ -1569,10 +1638,11 @@ def main():
         elif choice == "6":
             df_prof, df_posts, df_comm = ask_and_get_profile()
         elif choice == "7":
-            df_comm = import_comments_from_file(df_comm, df_posts)
+            df_comm = import_comments_from_file(
+                df_comm, df_posts, platform="threads" if _is_threads_profile(df_prof) else "instagram")
         elif choice == "8":
             success = login_via_cookie()
-            if success and df_posts is not None and not df_posts.empty:
+            if success and df_posts is not None and not df_posts.empty and not _is_threads_profile(df_prof):
                 ask_c = input(f"Бажаєте зараз завантажити коментарі для відкритого профілю ({len(df_posts)} постів)? (y/n): ").strip().lower()
                 if ask_c in ("y", "yes", "так", "т", "1"):
                     df_comm = sync_comments_for_current_posts(df_posts, df_comm)

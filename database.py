@@ -37,15 +37,35 @@ def is_postgres_available(db_url: str = DEFAULT_DB_URL) -> bool:
         return False
 
 
-def init_db(db_url: str = DEFAULT_DB_URL):
-    """Створює необхідні таблиці з нормалізованою структурою та зовнішніми ключами."""
-    if db_url in _INITIALIZED:
-        return True
-    if not is_postgres_available(db_url):
-        return False
+# Таблиці на платформу: Instagram зберігається як і раніше (profiles/posts/comments),
+# Threads — в окремих таблицях тієї ж структури, щоб однакові нікнейми не перезаписували одне одного
+PLATFORM_PREFIX = {"instagram": "", "threads": "threads_"}
 
-    ddl = """
-    CREATE TABLE IF NOT EXISTS profiles (
+
+def _tables(platform: str) -> dict:
+    if platform not in PLATFORM_PREFIX:
+        raise ValueError(f"Невідома платформа: {platform}")
+    pre = PLATFORM_PREFIX[platform]
+    return {"profiles": f"{pre}profiles", "posts": f"{pre}posts", "comments": f"{pre}comments",
+            "uniq": f"{pre}comments_unique_idx"}
+
+
+def _profile_url(platform: str, username: str) -> str:
+    if platform == "threads":
+        return f"https://www.threads.com/@{username}"
+    return f"https://www.instagram.com/{username}/"
+
+
+def _post_url(platform: str, shortcode: str, username: str = "") -> str:
+    if platform == "threads":
+        return f"https://www.threads.com/@{username}/post/{shortcode}" if username else f"https://www.threads.com/post/{shortcode}"
+    return f"https://www.instagram.com/p/{shortcode}/"
+
+
+def _ddl(platform: str) -> str:
+    t = _tables(platform)
+    return f"""
+    CREATE TABLE IF NOT EXISTS {t['profiles']} (
         username VARCHAR(150) PRIMARY KEY,
         full_name TEXT,
         bio TEXT,
@@ -54,12 +74,11 @@ def init_db(db_url: str = DEFAULT_DB_URL):
         profile_url TEXT
     );
 
-    -- Додати колонку posts_count, якщо таблиця вже існувала без неї
-    ALTER TABLE profiles ADD COLUMN IF NOT EXISTS posts_count INT DEFAULT 0;
+    ALTER TABLE {t['profiles']} ADD COLUMN IF NOT EXISTS posts_count INT DEFAULT 0;
 
-    CREATE TABLE IF NOT EXISTS posts (
+    CREATE TABLE IF NOT EXISTS {t['posts']} (
         shortcode VARCHAR(100) PRIMARY KEY,
-        username VARCHAR(150) REFERENCES profiles(username) ON DELETE CASCADE,
+        username VARCHAR(150) REFERENCES {t['profiles']}(username) ON DELETE CASCADE,
         post_caption TEXT,
         likes INT DEFAULT 0,
         comments_count INT DEFAULT 0,
@@ -67,24 +86,33 @@ def init_db(db_url: str = DEFAULT_DB_URL):
         post_date TIMESTAMP
     );
 
-    -- Додати колонку post_date для сортування за часом публікації
-    ALTER TABLE posts ADD COLUMN IF NOT EXISTS post_date TIMESTAMP;
+    ALTER TABLE {t['posts']} ADD COLUMN IF NOT EXISTS post_date TIMESTAMP;
 
-    CREATE TABLE IF NOT EXISTS comments (
+    CREATE TABLE IF NOT EXISTS {t['comments']} (
         id SERIAL PRIMARY KEY,
-        shortcode VARCHAR(100) REFERENCES posts(shortcode) ON DELETE CASCADE,
+        shortcode VARCHAR(100) REFERENCES {t['posts']}(shortcode) ON DELETE CASCADE,
         author VARCHAR(150),
         comment_text TEXT,
-        CONSTRAINT comments_unique_idx UNIQUE (shortcode, author, comment_text)
-    );
+        CONSTRAINT {t['uniq']} UNIQUE (shortcode, author, comment_text)
+    )
     """
+
+
+def init_db(db_url: str = DEFAULT_DB_URL):
+    """Створює необхідні таблиці (Instagram і Threads) з нормалізованою структурою та зовнішніми ключами."""
+    if db_url in _INITIALIZED:
+        return True
+    if not is_postgres_available(db_url):
+        return False
+
     try:
         engine = get_engine(db_url)
         with engine.begin() as conn:
-            for statement in ddl.strip().split(";"):
-                stmt = statement.strip()
-                if stmt:
-                    conn.execute(text(stmt))
+            for platform in PLATFORM_PREFIX:
+                for statement in _ddl(platform).strip().split(";"):
+                    stmt = statement.strip()
+                    if stmt:
+                        conn.execute(text(stmt))
         _INITIALIZED.add(db_url)
         return True
     except Exception as e:
@@ -92,13 +120,16 @@ def init_db(db_url: str = DEFAULT_DB_URL):
         return False
 
 
-def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame, db_url: str = DEFAULT_DB_URL):
+def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame,
+                     db_url: str = DEFAULT_DB_URL, platform: str = "instagram"):
     """
     Нормалізоване збереження даних у PostgreSQL з обробкою конфліктів (UPSERT).
     Використовує пакетні запити (executemany). Повертає (ok, повідомлення).
     """
     if not init_db(db_url):
         return False, "PostgreSQL не доступний (робота продовжується в пам'яті)."
+
+    t = _tables(platform)
 
     prof_rows, post_rows, stub_profiles, comm_rows, stub_posts = [], [], {}, [], {}
 
@@ -113,7 +144,7 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
                 "bio": str(row.get("bio", "") or ""),
                 "fol": int(row.get("followers", 0) or 0),
                 "pc": int(row.get("posts_count", 0) or 0),
-                "url": str(row.get("profile_url", "") or f"https://www.instagram.com/{u}/"),
+                "url": str(row.get("profile_url", "") or _profile_url(platform, u)),
             })
 
     if df_posts is not None and not df_posts.empty:
@@ -123,7 +154,7 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
             if not sc:
                 continue
             if u:
-                stub_profiles[u] = {"u": u, "url": f"https://www.instagram.com/{u}/"}
+                stub_profiles[u] = {"u": u, "url": _profile_url(platform, u)}
             pd_raw = row.get("post_date")
             pd_val = None
             if pd_raw is not None and not pd.isna(pd_raw) and str(pd_raw).strip() not in ("", "None", "NaT"):
@@ -133,7 +164,7 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
                 "cap": str(row.get("post_caption", "") or ""),
                 "likes": int(row.get("likes", 0) or 0),
                 "cc": int(row.get("comments_count", 0) or 0),
-                "url": str(row.get("post_url", "") or f"https://www.instagram.com/p/{sc}/"),
+                "url": str(row.get("post_url", "") or _post_url(platform, sc, u)),
                 "pd": pd_val,
             })
 
@@ -144,14 +175,14 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
             txt = str(row.get("comment_text", "")).strip()
             if not sc or not txt:
                 continue
-            stub_posts[sc] = {"sc": sc, "url": f"https://www.instagram.com/p/{sc}/"}
+            stub_posts[sc] = {"sc": sc, "url": _post_url(platform, sc)}
             comm_rows.append({"sc": sc, "author": author, "txt": txt})
 
     try:
         with get_engine(db_url).begin() as conn:
             if prof_rows:
-                conn.execute(text("""
-                    INSERT INTO profiles (username, full_name, bio, followers, posts_count, profile_url)
+                conn.execute(text(f"""
+                    INSERT INTO {t['profiles']} (username, full_name, bio, followers, posts_count, profile_url)
                     VALUES (:u, :fn, :bio, :fol, :pc, :url)
                     ON CONFLICT (username) DO UPDATE SET
                         full_name = EXCLUDED.full_name,
@@ -162,31 +193,31 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
                 """), prof_rows)
 
             if stub_profiles:
-                conn.execute(text("""
-                    INSERT INTO profiles (username, profile_url) VALUES (:u, :url)
+                conn.execute(text(f"""
+                    INSERT INTO {t['profiles']} (username, profile_url) VALUES (:u, :url)
                     ON CONFLICT (username) DO NOTHING
                 """), list(stub_profiles.values()))
 
             if post_rows:
-                conn.execute(text("""
-                    INSERT INTO posts (shortcode, username, post_caption, likes, comments_count, post_url, post_date)
+                conn.execute(text(f"""
+                    INSERT INTO {t['posts']} (shortcode, username, post_caption, likes, comments_count, post_url, post_date)
                     VALUES (:sc, :u, :cap, :likes, :cc, :url, :pd)
                     ON CONFLICT (shortcode) DO UPDATE SET
-                        username = COALESCE(EXCLUDED.username, posts.username),
+                        username = COALESCE(EXCLUDED.username, {t['posts']}.username),
                         post_caption = EXCLUDED.post_caption,
                         likes = EXCLUDED.likes,
                         comments_count = EXCLUDED.comments_count,
                         post_url = EXCLUDED.post_url,
-                        post_date = COALESCE(EXCLUDED.post_date, posts.post_date)
+                        post_date = COALESCE(EXCLUDED.post_date, {t['posts']}.post_date)
                 """), post_rows)
 
             if comm_rows:
-                conn.execute(text("""
-                    INSERT INTO posts (shortcode, post_url) VALUES (:sc, :url)
+                conn.execute(text(f"""
+                    INSERT INTO {t['posts']} (shortcode, post_url) VALUES (:sc, :url)
                     ON CONFLICT (shortcode) DO NOTHING
                 """), list(stub_posts.values()))
-                conn.execute(text("""
-                    INSERT INTO comments (shortcode, author, comment_text)
+                conn.execute(text(f"""
+                    INSERT INTO {t['comments']} (shortcode, author, comment_text)
                     VALUES (:sc, :author, :txt)
                     ON CONFLICT (shortcode, author, comment_text) DO NOTHING
                 """), comm_rows)
@@ -196,21 +227,23 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
         return False, f"Помилка запису в PostgreSQL: {e}"
 
 
-def fetch_profile_from_db(username: str, db_url: str = DEFAULT_DB_URL):
+def fetch_profile_from_db(username: str, db_url: str = DEFAULT_DB_URL, platform: str = "instagram"):
     """
     Завантажує повні дані конкретного профілю з PostgreSQL.
     Якщо знайдено — повертає (df_prof, df_posts, df_comm), інакше повертає порожні таблиці.
     """
     if not is_postgres_available(db_url):
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    init_db(db_url)  # створює таблиці, яких ще немає (наприклад, для Threads у вже наявній базі)
 
+    t = _tables(platform)
     clean_u = username.strip().lstrip("@").lower()
     try:
         engine = get_engine(db_url)
         with engine.connect() as conn:
             # Читаємо профіль
             df_prof = pd.read_sql(
-                text("SELECT * FROM profiles WHERE LOWER(username) = :u"),
+                text(f"SELECT * FROM {t['profiles']} WHERE LOWER(username) = :u"),
                 conn,
                 params={"u": clean_u}
             )
@@ -219,7 +252,7 @@ def fetch_profile_from_db(username: str, db_url: str = DEFAULT_DB_URL):
 
             # Читаємо пости, сортуючи від найновіших до найстаріших
             df_posts = pd.read_sql(
-                text("SELECT * FROM posts WHERE LOWER(username) = :u ORDER BY post_date DESC NULLS LAST, shortcode DESC"),
+                text(f"SELECT * FROM {t['posts']} WHERE LOWER(username) = :u ORDER BY post_date DESC NULLS LAST, shortcode DESC"),
                 conn,
                 params={"u": clean_u}
             )
@@ -228,7 +261,7 @@ def fetch_profile_from_db(username: str, db_url: str = DEFAULT_DB_URL):
             shortcodes = [str(x) for x in df_posts["shortcode"].dropna().unique()]
             if shortcodes:
                 df_comm = pd.read_sql(
-                    text("SELECT id, shortcode, author, comment_text FROM comments WHERE shortcode = ANY(:scs)"),
+                    text(f"SELECT id, shortcode, author, comment_text FROM {t['comments']} WHERE shortcode = ANY(:scs)"),
                     conn,
                     params={"scs": shortcodes}
                 )

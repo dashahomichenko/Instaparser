@@ -25,6 +25,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 import database
 import threads_parser
+import nlp_engine
 
 # Кешування сесії Instagram на диску для автоматичного входу без повторного введення
 SESSION_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instagram_session.json")
@@ -1536,6 +1537,72 @@ def run_batch_mode():
         print(f"[Пакет] З помилкою: {', '.join(failed)} — запустіть пакет ще раз, щоб повторити лише їх.")
 
 
+def _analysis_texts(df_posts: pd.DataFrame, df_comm: pd.DataFrame, source: str) -> list[str]:
+    """Збирає тексти для аналізу: коментарі (c), описи постів (p) або все разом (a)."""
+    texts = []
+    if source in ("c", "a") and df_comm is not None and not df_comm.empty:
+        texts += df_comm["comment_text"].fillna("").astype(str).tolist()
+    if source in ("p", "a") and df_posts is not None and not df_posts.empty:
+        texts += df_posts["post_caption"].fillna("").astype(str).tolist()
+    return [t for t in texts if t.strip()]
+
+
+def run_linguistic_analysis(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
+    """Етап 4: частоти лем, біграми, @згадки та хмара слів."""
+    src = input("Що аналізувати? c - коментарі, p - описи постів, a - все (Enter = c): ").strip().lower() or "c"
+    texts = _analysis_texts(df_posts, df_comm, src if src in ("c", "p", "a") else "c")
+    if not texts:
+        print("\n[Немає текстів для аналізу. Спершу зберіть профіль або імпортуйте коментарі.]")
+        return
+
+    print(f"\n--- ЛІНГВІСТИЧНИЙ АНАЛІЗ ({len(texts)} текстів) ---")
+    words = nlp_engine.get_word_frequencies(texts, top_n=25)
+    print("\nТоп-25 лем (початкових форм слів):")
+    for i, (w, c) in enumerate(words, 1):
+        print(f"{i:>3}. {w:<22} {c}")
+
+    bigrams = nlp_engine.get_bigram_frequencies(texts, top_n=15)
+    print("\nТоп-15 словосполучень (біграм):")
+    for i, (b, c) in enumerate(bigrams, 1):
+        print(f"{i:>3}. {b:<30} {c}")
+
+    mentions = pd.Series([m for t in texts for m in nlp_engine.extract_mentions(t)]).value_counts().head(10)
+    if not mentions.empty:
+        print("\nНайчастіше згадувані акаунти (@):")
+        for name, c in mentions.items():
+            print(f"  @{name:<25} {c}")
+
+    if _ask_yes_no("Створити хмару слів (PNG)?", default=True):
+        folder = input("Тека для картинки (Enter = поточна): ").strip().strip('"') or "."
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as e:
+            print(f"Не вдалося використати теку «{folder}»: {e}")
+            return
+        path = nlp_engine.generate_wordcloud(dict(nlp_engine.get_word_frequencies(texts, top_n=100)),
+                                             os.path.join(folder, "wordcloud.png"))
+        print(f"Хмару слів збережено: {os.path.abspath(path)}" if path else "Не вдалося створити хмару слів.")
+
+
+def run_bm25_search(df_comm: pd.DataFrame):
+    """Етап 5: ранжований пошук коментарів за Okapi BM25."""
+    if df_comm is None or df_comm.empty:
+        print("\n[Коментарів у пам'яті немає — шукати ніде.]")
+        return
+    print(f"\n--- ПОШУК OKAPI BM25 (корпус: {len(df_comm)} коментарів) ---")
+    engine = nlp_engine.BM25Search(df_comm)
+    while True:
+        query = input("Пошуковий запит (Enter = повернутись у меню): ").strip()
+        if not query:
+            return
+        res = engine.search(query, top_k=15)
+        if res.empty:
+            print("Нічого не знайдено.")
+            continue
+        cols = [c for c in ("bm25_score", "author", "comment_text", "shortcode") if c in res.columns]
+        print_clean_table(res[cols])
+
+
 def main():
     print("=== КОНСОЛЬНИЙ ПАРСЕР INSTAGRAM / THREADS ===")
 
@@ -1600,11 +1667,17 @@ def main():
         print("9 - Пакетний режим: кілька акаунтів по черзі")
         print("10 - Налаштування збору (ліміт коментарів, фото/відео)")
         print("11 - Вхід у Threads (відкриє вікно браузера)")
+        print("12 - Лінгвістичний аналіз (леми, біграми, @згадки, хмара слів)")
+        print("13 - Пошук по коментарях (Okapi BM25)")
         print("0 - Вихід")
 
-        choice = input("Оберіть дію (0-11): ").strip()
+        choice = input("Оберіть дію (0-13): ").strip()
 
-        if choice == "11":
+        if choice == "12":
+            run_linguistic_analysis(df_posts, df_comm)
+        elif choice == "13":
+            run_bm25_search(df_comm)
+        elif choice == "11":
             threads_parser.login_threads_via_browser()
         elif choice == "9":
             run_batch_mode()

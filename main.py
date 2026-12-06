@@ -829,7 +829,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
         nonlocal total_comments, db_down
         if db_down or not (posts_to_upsert or new_comm_data):
             return
-        ok, _ = database.save_to_postgres(
+        ok, msg = database.save_to_postgres(
             pd.DataFrame(new_prof_data),
             pd.DataFrame(posts_to_upsert),
             pd.DataFrame(new_comm_data)
@@ -840,6 +840,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
             new_comm_data.clear()
         else:
             db_down = True  # не повторюємо невдалі спроби (кожна може чекати тайм-аут)
+            print(f"\n[БД] Увага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
 
     try:
         L = get_instaloader_instance()
@@ -1132,7 +1133,9 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
     df_new_comm = pd.DataFrame(new_comm_data)
 
     if not df_upsert_posts.empty or not df_new_comm.empty or not df_new_prof.empty:
-        database.save_to_postgres(df_new_prof, df_upsert_posts, df_new_comm)
+        ok, msg = database.save_to_postgres(df_new_prof, df_upsert_posts, df_new_comm)
+        if not ok and not db_down:
+            print(f"\n[БД] Увага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
 
     # Виводимо детальний звіт синхронізації
     print(f"\n[Синхронізація] Результат перевірки з Instagram для @{username}:")

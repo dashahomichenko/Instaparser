@@ -564,12 +564,13 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
         new_prof = len(prof_rows) > saved["prof"]  # профіль оновлюємо завжди (підписники, біо)
         if db_down or not (new_p or new_c or new_prof):
             return
-        ok, _ = database.save_to_postgres(pd.DataFrame(prof_rows), pd.DataFrame(new_p), pd.DataFrame(new_c),
-                                          platform=PLATFORM)
+        ok, msg = database.save_to_postgres(pd.DataFrame(prof_rows), pd.DataFrame(new_p), pd.DataFrame(new_c),
+                                            platform=PLATFORM)
         if ok:
             saved["posts"], saved["comms"], saved["prof"] = len(post_rows), len(comm_rows), len(prof_rows)
         else:
             db_down = True
+            print(f"\n[БД] Увага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
 
     try:
         sync_playwright = _import_playwright()

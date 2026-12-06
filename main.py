@@ -1441,6 +1441,22 @@ def _save_batch_progress(progress: dict):
         pass
 
 
+def split_account_tokens(raw: str) -> list[str]:
+    """
+    Розбиває список акаунтів (через кому / пробіл / новий рядок) на окремі посилання чи нікнейми.
+    Ігнорує нумерацію списку: "1. https://...", "2) @name", "3.https://...".
+    """
+    tokens = []
+    for t in re.split(r"[,\s;]+", raw or ""):
+        t = t.strip()
+        if not t or re.fullmatch(r"\d+[.)]", t):
+            continue  # "1." / "12)" — це номер у списку, а не нікнейм (нікнейм не може закінчуватись крапкою)
+        t = re.sub(r"^\d+[.)](?=https?://|www\.|@)", "", t)  # "1.https://..." або "4)@name" без пробілу
+        if t:
+            tokens.append(t)
+    return tokens
+
+
 def run_batch_mode():
     """
     Пакетний режим: список акаунтів обробляється по черзі без запитань,
@@ -1455,7 +1471,7 @@ def run_batch_mode():
             raw = f.read()
     else:
         raw = src
-    tokens = [t.strip() for t in re.split(r"[,\s;]+", raw) if t.strip()]
+    tokens = split_account_tokens(raw)
     default_platform = None
     if any(parse_profile_input(t)[0] is None for t in tokens):
         print("Для нікнеймів без посилання потрібно вказати платформу.")

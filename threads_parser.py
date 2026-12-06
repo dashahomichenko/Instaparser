@@ -17,11 +17,12 @@ BROWSER_PROFILE_DIR = os.path.join(BASE_DIR, "threads_browser_profile")
 # Порядок пошуку браузера: Edge (є в Windows), Chrome, а потім власний Chromium від Playwright
 BROWSER_CHANNELS = ("msedge", "chrome", None)
 
-SCROLL_PAUSE = (1.3, 2.4)        # випадкова пауза між прокрутками, с
+SCROLL_PAUSE = (0.9, 1.7)        # випадкова пауза між прокрутками, с
 PROFILE_STAGNATION = 4           # скільки прокруток поспіль без нових постів = кінець стрічки
-REPLIES_STAGNATION = 3
+REPLIES_STAGNATION = 2
 MAX_SCROLL_ROUNDS = 600
-POST_PAUSE = (1.5, 3.0)          # пауза між відкриттям сторінок постів
+POST_PAUSE = (0.8, 1.6)          # пауза між відкриттям сторінок постів
+REPLY_TABS = 3                   # скільки постів із відповідями відкривати одночасно (1 = по черзі)
 LONG_PAUSE_EVERY = 40            # довга пауза кожні N відкритих постів
 LONG_PAUSE = (10, 20)
 
@@ -38,6 +39,18 @@ def _clean(val) -> str:
     if val is None:
         return ""
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(val)).strip()
+
+
+def _fmt_duration(seconds: float) -> str:
+    """Форматує тривалість у читабельний вигляд (наприклад, '1 хв 5 с')."""
+    secs = max(0, int(round(seconds)))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} год {m:02d} хв {s:02d} с"
+    if m:
+        return f"{m} хв {s} с"
+    return f"{s} с"
 
 
 def parse_threads_username(text: str) -> str:
@@ -158,27 +171,66 @@ class _Collector:
         return out
 
     def replies_to(self, post_code: str) -> list[dict]:
-        """Відповіді на сторінці поста: усі пости-відповіді, окрім самого поста."""
-        out = [p for p in self.posts.values()
-               if p.get("code") != post_code and _app_info(p).get("is_reply")]
+        """
+        Прямі відповіді на пост. На сторінці поста Threads також віддає рекомендовані пости та відповіді
+        в чужих гілках — відкидаємо їх за автором і id батьківського поста.
+        """
+        parent = self.posts.get(post_code)
+        parent_pk = str((parent or {}).get("pk") or str((parent or {}).get("id") or "").split("_")[0] or "")
+        parent_author = _username_of(parent).lower() if parent else ""
+        out = []
+        for p in self.posts.values():
+            info = _app_info(p)
+            if p.get("code") == post_code or not info.get("is_reply"):
+                continue
+            to_pk = str(info.get("reply_to_post_id") or p.get("reply_to_post_id") or "")
+            if parent_pk and to_pk and to_pk != parent_pk:
+                continue  # відповідь у чужій гілці
+            reply_to = info.get("reply_to_author")
+            to_name = str(reply_to.get("username") or "").lower() if isinstance(reply_to, dict) else ""
+            if parent_author and to_name and to_name != parent_author:
+                continue
+            out.append(p)
         out.sort(key=lambda p: p.get("taken_at") or 0)
         return out
 
 
 # ---------------------------------------------------------------- браузер
 
-def _launch_context(pw, headless: bool = True):
+def _block_heavy(route):
+    """Картинки, відео та шрифти не потрібні для збору тексту — не завантажуємо їх (сторінки відкриваються швидше)."""
+    if route.request.resource_type in ("image", "media", "font"):
+        return route.abort()
+    return route.continue_()
+
+
+def _launch_context(pw, headless: bool = True, light: bool = False):
     """Запускає браузер із постійним профілем (вхід у Threads зберігається між запусками)."""
     last_err = None
     for channel in BROWSER_CHANNELS:
         profile = os.path.join(BROWSER_PROFILE_DIR, channel or "chromium")
         os.makedirs(profile, exist_ok=True)
         kwargs = dict(user_data_dir=profile, headless=headless, locale="en-US",
-                      viewport={"width": 1280, "height": 1800})
+                      # без банера "керується автоматизованим ПЗ" і без navigator.webdriver=true,
+                      # інакше Instagram/Threads віддають зламану або порожню сторінку входу
+                      ignore_default_args=["--enable-automation"],
+                      args=["--disable-blink-features=AutomationControlled"])
+        if headless:
+            kwargs["viewport"] = {"width": 1280, "height": 1800}   # високе вікно — довша стрічка при зборі
+        else:
+            # видиме вікно входу: природний розмір вікна, а не фіксований 1280x1800
+            kwargs["no_viewport"] = True
+            kwargs["args"].append("--start-maximized")
         if channel:
             kwargs["channel"] = channel
         try:
-            return pw.chromium.launch_persistent_context(**kwargs)
+            ctx = pw.chromium.launch_persistent_context(**kwargs)
+            if last_err is not None:
+                print(f"[Увага] Основний браузер недоступний (можливо, вже запущена інша копія програми з тим самим входом): "
+                      f"використано '{channel or 'chromium'}' — вхід у Threads там може бути відсутній.")
+            if light:
+                ctx.route("**/*", _block_heavy)
+            return ctx
         except Exception as e:  # цього браузера немає або профіль зайнятий — пробуємо наступний
             last_err = e
     raise RuntimeError(f"{_INSTALL_HINT}\n(деталі: {last_err})")
@@ -210,22 +262,71 @@ def is_threads_logged_in() -> bool:
             ctx.close()
 
 
-def login_threads_via_browser() -> bool:
+def has_threads_profile() -> bool:
+    """Швидка перевірка наявності файлів браузерного профілю Threads без запуску браузера."""
+    if not os.path.isdir(BROWSER_PROFILE_DIR):
+        return False
+    for _, _, files in os.walk(BROWSER_PROFILE_DIR):
+        if any(f.lower().startswith("cookies") or f.lower() == "local state" for f in files):
+            return True
+    return False
+
+
+def logout_threads() -> bool:
+    """Очищає збережений браузерний профіль Threads."""
+    import shutil
+    if not os.path.exists(BROWSER_PROFILE_DIR):
+        return True
+    try:
+        shutil.rmtree(BROWSER_PROFILE_DIR, ignore_errors=False)
+        return True
+    except Exception:
+        return False
+
+
+def _enter_pressed() -> bool:
+    """Чи натиснув користувач Enter (без блокування). Працює у Windows; в інших ОС — завжди False."""
+    try:
+        import msvcrt
+        while msvcrt.kbhit():
+            if msvcrt.getwch() in ("\r", "\n"):
+                return True
+    except ImportError:
+        pass
+    return False
+
+
+def login_threads_via_browser(timeout_s: int = 300) -> bool:
     """
     Відкриває вікно браузера на сторінці входу Threads. Користувач входить сам (програма
-    не бачить і не зберігає пароль) і повертається в консоль. Сесія лишається в браузерному профілі.
+    не бачить і не зберігає пароль). Вхід визначається автоматично; Enter — завершити раніше.
+    Сесія лишається в браузерному профілі.
     """
     try:
         sync_playwright = _import_playwright()
         print("\n--- ВХІД У THREADS ---")
-        print("Зараз відкриється вікно браузера. Увійдіть у свій акаунт Threads (через Instagram або логін).")
-        print("Коли побачите свою стрічку — поверніться сюди й натисніть Enter. Вікно закриється саме.")
+        print("Зараз відкриється вікно браузера. Увійдіть через Instagram або логін/пароль.")
+        print("ВАЖЛИВО: якщо Threads показує кнопку з вашим акаунтом (\"Continue as ...\" / \"Продовжити як ...\"),")
+        print("натисніть її — без цього вхід у Threads не завершується. Дочекайтеся стрічки.")
+        print(f"Програма сама помітить вхід (чекаю до {timeout_s // 60} хв). Можна натиснути Enter, щоб завершити раніше.")
+        logged = False
         with sync_playwright() as pw:
             ctx = _launch_context(pw, headless=False)
             try:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 page.goto("https://www.threads.com/login", wait_until="domcontentloaded")
-                input("Натисніть Enter після входу... ")
+                deadline = time.time() + timeout_s
+                while time.time() < deadline:
+                    if _is_logged_in(ctx):
+                        page.wait_for_timeout(3000)  # даємо сторінці дописати всі cookies
+                        break
+                    if _enter_pressed():
+                        break
+                    try:
+                        page.wait_for_timeout(1000)
+                    except Exception:
+                        break  # вікно закрито вручну
+                logged = _is_logged_in(ctx)
             except Exception as e:
                 print(f"[Увага] Під час входу сталася помилка: {e}")
             finally:
@@ -233,23 +334,22 @@ def login_threads_via_browser() -> bool:
                     ctx.close()
                 except Exception:
                     pass
-        logged = is_threads_logged_in()
     except RuntimeError as e:
         print(f"[Помилка] {e}")
         return False
     if logged:
         print("[OK] Вхід у Threads збережено. Тепер можна збирати всі пости та відповіді.")
     else:
-        print("[Увага] Не бачу збереженого входу. Спробуйте ще раз і дочекайтеся відкриття стрічки перед Enter.")
+        print("[Увага] Не бачу збереженого входу. Якщо була кнопка \"Continue as ...\" — натисніть її і дочекайтеся стрічки.")
     return logged
 
 
-def _goto(page, url: str, attempts: int = 3):
+def _goto(page, url: str, attempts: int = 3, settle_ms: int = 2500):
     last = None
     for i in range(attempts):
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(2500)
+            page.wait_for_timeout(settle_ms)
             return
         except Exception as e:
             last = e
@@ -257,11 +357,13 @@ def _goto(page, url: str, attempts: int = 3):
     raise RuntimeError(f"Не вдалося відкрити {url}: {last}")
 
 
-def _scroll_until(page, col: _Collector, count_fn, want: int | None, stagnation: int):
+def _scroll_until(page, col: _Collector, count_fn, want: int | None, stagnation: int, should_stop=None):
     """Прокручує сторінку, поки не назбирано want елементів або поки нові дані не припинять приходити."""
     stale = 0
     prev = count_fn()
     for _ in range(MAX_SCROLL_ROUNDS):
+        if should_stop and should_stop():
+            return
         if want is not None and prev >= want:
             return
         page.mouse.wheel(0, 5000)
@@ -272,6 +374,100 @@ def _scroll_until(page, col: _Collector, count_fn, want: int | None, stagnation:
         prev = cur
         if stale >= stagnation:
             return
+
+
+def _response_feeder(col: "_Collector"):
+    """Обробник відповідей однієї вкладки: JSON з /graphql іде в збирач саме цієї вкладки."""
+    def on_response(resp):
+        try:
+            if "graphql" in resp.url:
+                col.feed_text(resp.text())
+        except Exception:
+            pass  # відповідь без тіла (редирект, скасований запит) — пропускаємо
+    return on_response
+
+
+def _load_reply_pages(ctx, rows: list[dict], max_comments: int, should_stop=None) -> list[dict]:
+    """
+    Відкриває пости з rows одночасно у окремих вкладках: завантаження й прокрутка йдуть паралельно
+    (одна спільна пауза на всі вкладки за раунд). Повертає [{"row", "col", "err"}] у тому ж порядку.
+    """
+    jobs = []
+    try:
+        for row in rows:
+            if should_stop and should_stop():
+                break
+            col = _Collector()
+            job = {"row": row, "col": col, "err": None, "page": None}
+            jobs.append(job)
+            try:
+                page = ctx.new_page()
+                job["page"] = page
+                page.on("response", _response_feeder(col))
+                page.goto(row["post_url"], wait_until="commit", timeout=45000)  # не чекаємо кінця завантаження
+            except Exception as e:
+                job["err"] = e
+
+        # 1) дочитуємо завантаження кожної вкладки
+        for job in jobs:
+            if job["err"] is not None or (should_stop and should_stop()):
+                continue
+            row, page, col = job["row"], job["page"], job["col"]
+            sc = row["shortcode"]
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=45000)
+                page.wait_for_timeout(700)
+                col.feed_html(page.content())
+                if not col.replies_to(sc):  # сторінка іноді завантажується без відповідей — одна повторна спроба
+                    page.reload(wait_until="domcontentloaded", timeout=45000)
+                    page.wait_for_timeout(1500)
+                    col.feed_html(page.content())
+            except Exception as e:
+                job["err"] = e
+
+        # 2) спільна прокрутка: усі вкладки, яким ще бракує відповідей, прокручуються в одному раунді
+        for job in jobs:
+            job["want"] = min(max_comments, job["row"]["comments_count"])
+            job["prev"] = len(job["col"].replies_to(job["row"]["shortcode"])) if job["err"] is None else 0
+            job["stale"] = 0
+        for _ in range(MAX_SCROLL_ROUNDS):
+            if should_stop and should_stop():
+                break
+            need = [j for j in jobs if j["err"] is None and j["prev"] < j["want"] and j["stale"] < REPLIES_STAGNATION]
+            if not need:
+                break
+            alive = []
+            for j in need:
+                try:
+                    j["page"].mouse.wheel(0, 5000)
+                    alive.append(j)
+                except Exception as e:
+                    j["err"] = e
+            if not alive:
+                break
+            try:
+                alive[0]["page"].wait_for_timeout(int(random.uniform(*SCROLL_PAUSE) * 1000))
+            except Exception:
+                time.sleep(random.uniform(*SCROLL_PAUSE))
+            for j in alive:
+                if j["err"] is not None:
+                    continue
+                try:
+                    j["col"].feed_html(j["page"].content())
+                except Exception as e:
+                    j["err"] = e
+                    continue
+                cur = len(j["col"].replies_to(j["row"]["shortcode"]))
+                j["stale"] = 0 if cur > j["prev"] else j["stale"] + 1
+                j["prev"] = cur
+    finally:
+        for job in jobs:
+            try:
+                if job["page"] is not None:
+                    job["page"].close()
+            except Exception:
+                pass
+    return jobs
 
 
 # ---------------------------------------------------------------- основний збір
@@ -308,7 +504,7 @@ def _profile_row(username: str, user: dict | None, fallback_post: dict | None, p
 
 
 def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max_comments: int = 50,
-                                progress=None):
+                                progress=None, should_stop=None):
     """
     Синхронізація профілю Threads з PostgreSQL (так само, як для Instagram):
     нові пости додаються, змінені оновлюються, відповіді збираються лише для нових постів
@@ -316,6 +512,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
     progress(current, total, prefix, extra) — необов'язкова функція для шкали прогресу.
     Повертає (df_профіль, df_пости, df_коментарі).
     """
+    t_start = time.time()
     username = parse_threads_username(username)
     if not username:
         print("[Помилка] Не вдалося визначити нікнейм. Введіть нікнейм або посилання на профіль Threads (не на пост).")
@@ -372,7 +569,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
     try:
         sync_playwright = _import_playwright()
         with sync_playwright() as pw:
-            ctx = _launch_context(pw, headless=True)
+            ctx = _launch_context(pw, headless=True, light=True)
             try:
                 logged_in = _is_logged_in(ctx)
                 page = ctx.new_page()
@@ -392,7 +589,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
                 _goto(page, f"https://www.threads.com/@{username}")
                 col.feed_html(page.content())
                 want = (max_posts + 3) if max_posts else None  # +3: закріплені пости стоять поза порядком
-                _scroll_until(page, col, lambda: len(col.own_posts(username)), want, PROFILE_STAGNATION)
+                _scroll_until(page, col, lambda: len(col.own_posts(username)), want, PROFILE_STAGNATION, should_stop=should_stop)
 
                 own = col.own_posts(username)
                 user = col.users.get(username.lower())
@@ -435,38 +632,47 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
                 show(len(own), len(own), f"нових {stats['new']}, оновл. {stats['updated']}")
                 sys.stdout.write("\n")
 
-                # --- 3. Відповіді під постами
+                # --- 3. Відповіді під постами (кілька вкладок одночасно)
+                ctx.remove_listener("response", on_response)  # далі кожна вкладка має власний збирач
+                try:
+                    page.close()
+                except Exception:
+                    pass
                 opened = 0
-                for i, row in enumerate(to_fetch, start=1):
-                    sc = row["shortcode"]
-                    show(i, len(to_fetch), f"{sc} · {row['comments_count']} відп.")
-                    try:
-                        holder["col"] = pcol = _Collector()
-                        _goto(page, row["post_url"])
-                        pcol.feed_html(page.content())
-                        _scroll_until(page, pcol, lambda: len(pcol.replies_to(sc)), max_comments, REPLIES_STAGNATION)
-                    except Exception as e:
-                        sys.stdout.write("\n")
-                        print(f"[Увага] Відповіді для [{sc}] пропущено: {e}")
-                        continue
-                    seen = set()
-                    got = 0
-                    for r in pcol.replies_to(sc):
-                        text = _post_text(r)
-                        author = _username_of(r) or "unknown"
-                        if not text or (author, text) in seen:
+                done = 0
+                for start in range(0, len(to_fetch), REPLY_TABS):
+                    if should_stop and should_stop():
+                        print("\n[Зупинка] Збір Threads зупинено користувачем. Зібране збережено.")
+                        break
+                    chunk = to_fetch[start:start + REPLY_TABS]
+                    opened_before = opened
+                    for job in _load_reply_pages(ctx, chunk, max_comments, should_stop=should_stop):
+                        row, pcol, err = job["row"], job["col"], job["err"]
+                        sc = row["shortcode"]
+                        done += 1
+                        show(done, len(to_fetch), f"{sc} · {row['comments_count']} відп.")
+                        if err is not None:
+                            sys.stdout.write("\n")
+                            print(f"[Увага] Відповіді для [{sc}] пропущено: {err}")
                             continue
-                        seen.add((author, text))
-                        comm_rows.append({"shortcode": sc, "author": author, "comment_text": text})
-                        got += 1
-                        if got >= max_comments:
-                            break
-                    opened += 1
-                    if i % 5 == 0:
-                        flush()
+                        seen = set()
+                        got = 0
+                        for r in pcol.replies_to(sc):
+                            text = _post_text(r)
+                            author = _username_of(r) or "unknown"
+                            if not text or (author, text) in seen:
+                                continue
+                            seen.add((author, text))
+                            comm_rows.append({"shortcode": sc, "author": author, "comment_text": text})
+                            got += 1
+                            if got >= max_comments:
+                                break
+                        opened += 1
+                    flush()
+                    if should_stop and should_stop():
+                        break
                     time.sleep(random.uniform(*POST_PAUSE))
-                    if opened % LONG_PAUSE_EVERY == 0:
-                        flush()
+                    if opened > opened_before and opened // LONG_PAUSE_EVERY > opened_before // LONG_PAUSE_EVERY:
                         pause = random.randint(*LONG_PAUSE)
                         sys.stdout.write("\n")
                         print(f"[Пауза] Оброблено {opened} постів. Відпочиваємо {pause} с, щоб не навантажувати Threads...")
@@ -500,6 +706,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
             print(f"  • Без змін: {stats['same']}")
         if comm_rows:
             print(f"  • Отримано відповідей: {len(comm_rows)}")
+        print(f"  • Витрачено часу: {_fmt_duration(time.time() - t_start)}")
 
     # --- Підсумкові таблиці: з бази (актуальні), а якщо бази немає — з пам'яті
     fin_prof, fin_posts, fin_comm = database.fetch_profile_from_db(username, platform=PLATFORM)
@@ -511,14 +718,17 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
         print(f"[Готово] Завантажено {len(fin_posts)} постів Threads з бази даних PostgreSQL.")
         return fin_prof, fin_posts, fin_comm
 
-    mem_prof = pd.concat([db_prof, pd.DataFrame(prof_rows)], ignore_index=True).drop_duplicates("username", keep="last")
+    mem_prof = pd.concat([db_prof, pd.DataFrame(prof_rows)], ignore_index=True)
+    if not mem_prof.empty and "username" in mem_prof.columns:
+        mem_prof = mem_prof.drop_duplicates("username", keep="last")
     mem_posts = pd.concat([db_posts, pd.DataFrame(post_rows)], ignore_index=True)
     mem_comm = pd.concat([db_comm, pd.DataFrame(comm_rows)], ignore_index=True)
-    if not mem_posts.empty:
+    if not mem_posts.empty and "shortcode" in mem_posts.columns:
         mem_posts = mem_posts.drop_duplicates("shortcode", keep="last")
-        mem_posts = mem_posts.sort_values("post_date", ascending=False, na_position="last")
+        if "post_date" in mem_posts.columns:
+            mem_posts = mem_posts.sort_values("post_date", ascending=False, na_position="last")
         if max_posts is not None:
             mem_posts = mem_posts.head(max_posts)
-    if not mem_comm.empty:
+    if not mem_comm.empty and {"shortcode", "author", "comment_text"}.issubset(mem_comm.columns):
         mem_comm = mem_comm.drop_duplicates(["shortcode", "author", "comment_text"], keep="first")
     return mem_prof, mem_posts, mem_comm

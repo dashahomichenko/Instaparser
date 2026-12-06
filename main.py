@@ -1320,9 +1320,9 @@ def _sanitize_df_for_excel(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
     clean_df = df.copy()
     for col in clean_df.columns:
-        if pd.api.types.is_datetime64tz_dtype(clean_df[col]):
+        if isinstance(clean_df[col].dtype, pd.DatetimeTZDtype):
             clean_df[col] = clean_df[col].dt.tz_localize(None)
-        elif clean_df[col].dtype == object:
+        elif pd.api.types.is_string_dtype(clean_df[col]) or clean_df[col].dtype == object:
             clean_df[col] = clean_df[col].apply(
                 lambda v: clean_xml_text(v.replace(tzinfo=None) if hasattr(v, "tzinfo") and v.tzinfo is not None else v)
                 if isinstance(v, str) else (v.replace(tzinfo=None) if hasattr(v, "tzinfo") and v.tzinfo is not None else v)
@@ -1760,7 +1760,8 @@ def main():
         print("4 - Пакетний режим: кілька акаунтів по черзі")
         print("5 - Налаштування збору (ліміт коментарів, фото/відео)")
         print("6 - Вхід у Threads (відкриє вікно браузера) [потрібен для повного збору Threads]")
-        start_choice = input("Ваш вибір (1-6): ").strip()
+        print("7 - Відкрити профіль із бази PostgreSQL (без парсингу)")
+        start_choice = input("Ваш вибір (1-7): ").strip()
 
         if start_choice == "1":
             df_prof, df_posts, df_comm = ask_and_get_profile()
@@ -1771,13 +1772,17 @@ def main():
             configure_collection_settings()
         elif start_choice == "6":
             threads_parser.login_threads_via_browser()
+        elif start_choice == "7":
+            df_prof, df_posts, df_comm = load_profile_from_db_cli()
+            if not df_prof.empty or not df_posts.empty:
+                break
         elif start_choice == "2":
             login_via_cookie()
         elif start_choice == "3":
             df_prof, df_posts, df_comm = load_demo_data()
             break
         else:
-            print("Будь ласка, оберіть число від 1 до 6.")
+            print("Будь ласка, оберіть число від 1 до 7.")
 
     while True:
         p_len = len(df_prof) if df_prof is not None else 0
@@ -1801,14 +1806,19 @@ def main():
         print("11 - Вхід у Threads (відкриє вікно браузера)")
         print("12 - Лінгвістичний аналіз (леми, біграми, @згадки, хмара слів)")
         print("13 - Пошук по коментарях (Okapi BM25)")
+        print("14 - Відкрити профіль із бази PostgreSQL")
         print("0 - Вихід")
 
-        choice = input("Оберіть дію (0-13): ").strip()
+        choice = input("Оберіть дію (0-14): ").strip()
 
         if choice == "12":
             run_linguistic_analysis(df_posts, df_comm)
         elif choice == "13":
             run_bm25_search(df_comm)
+        elif choice == "14":
+            new_p, new_ps, new_c = load_profile_from_db_cli()
+            if not new_p.empty or not new_ps.empty:
+                df_prof, df_posts, df_comm = new_p, new_ps, new_c
         elif choice == "11":
             threads_parser.login_threads_via_browser()
         elif choice == "9":

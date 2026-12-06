@@ -158,6 +158,29 @@ class ReviewFixesTests(unittest.TestCase):
             self.assertIsNotNone(wc)
             self.assertTrue(os.path.exists(wc))
 
+    def test_db_offline_warning_instead_of_missing_profile(self):
+        import contextlib
+        import io
+        buf1 = io.StringIO()
+        with mock.patch.object(database, "is_postgres_available", return_value=False), \
+             mock.patch.object(database, "save_to_postgres", return_value=(False, "offline")), \
+             mock.patch.object(main, "get_instaloader_instance", side_effect=RuntimeError("offline")), \
+             contextlib.redirect_stdout(buf1):
+            main.get_or_sync_profile("some_user")
+        out1 = buf1.getvalue()
+        self.assertIn("PostgreSQL не запущено", out1)
+        self.assertNotIn("у базі відсутній", out1)
+
+        buf2 = io.StringIO()
+        with mock.patch.object(database, "is_postgres_available", return_value=False), \
+             mock.patch.object(database, "save_to_postgres", return_value=(False, "offline")), \
+             mock.patch.object(threads_parser, "_import_playwright", side_effect=RuntimeError("offline")), \
+             contextlib.redirect_stdout(buf2):
+            threads_parser.get_or_sync_threads_profile("some_user")
+        out2 = buf2.getvalue()
+        self.assertIn("PostgreSQL не запущено", out2)
+        self.assertNotIn("у базі відсутній", out2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -786,8 +786,13 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
     print(f"\n[Перевірка] Перевіряємо наявність даних для @{username} у базі PostgreSQL...")
 
     # 1. Завантажуємо наявні дані з бази для порівняння
-    db_prof, db_posts, db_comm = database.fetch_profile_from_db(username)
-    
+    db_online = database.is_postgres_available()
+    if db_online:
+        db_prof, db_posts, db_comm = database.fetch_profile_from_db(username)
+    else:
+        db_prof, db_posts, db_comm = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        print("[БД] УВАГА: PostgreSQL не запущено (порт 5433 недоступний) — дані НЕ читаються і НЕ зберігаються в базу (працюємо лише в пам'яті).")
+
     existing_posts_map = {}
     if not db_posts.empty:
         for _, row in db_posts.iterrows():
@@ -803,7 +808,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
     if existing_posts_map:
         print(f"[БД] У базі знайдено {len(existing_posts_map)} збережених постів для @{username}.")
         print("[Синхронізація] Підключаємося до Instagram для перевірки нових постів та оновлень...")
-    else:
+    elif db_online:
         print(f"[БД] Профіль @{username} у базі відсутній. Починаємо первинне завантаження з Instagram...")
 
     new_prof_data = []
@@ -1587,6 +1592,8 @@ def run_batch_mode():
             todo = list(accounts)
 
     print(f"\n[Пакет] Акаунтів у черзі: {len(todo)}")
+    if not database.is_postgres_available():
+        print("[БД] УВАГА: PostgreSQL не запущено (порт 5433 недоступний)! Миттєвий експорт із бази та збереження в БД зараз не працюють — запустіть Docker (docker start instagram_postgres).")
     AUTO_CONFIRM_LARGE = True
     failed = []
     started = time.time()
@@ -1613,6 +1620,8 @@ def run_batch_mode():
                         exported_from_db = True
                         print(f"[Пакет] {u} експортовано з БД за {format_duration(time.time() - t0)}: "
                               f"постів {len(db_ps)}, коментарів {0 if db_c is None else len(db_c)}")
+                    elif not database.is_postgres_available():
+                        print("[БД] Профіль уже був у batch_progress.json, але PostgreSQL зараз офлайн — неможливо експортувати з бази без повторного збору.")
 
                 if not exported_from_db:
                     df_p, df_ps, df_c = collect_profile(acc[0], acc[1], max_posts)
@@ -1646,6 +1655,9 @@ def run_batch_mode():
 
 def load_profile_from_db_cli():
     """Завантажує збережений профіль безпосередньо з PostgreSQL без мережевих запитів."""
+    if not database.is_postgres_available():
+        print("\n[БД] PostgreSQL не запущено (порт 5433 недоступний). Спочатку запустіть Docker-контейнер.")
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     profiles = database.list_profiles("all")
     if not profiles:
         print("\n[БД] У базі PostgreSQL поки немає збережених профілів.")
@@ -1752,8 +1764,10 @@ def main():
 
     while True:
         auth_status = f"🟢 Авторизовано (@{CURRENT_SESSION['username']})" if CURRENT_SESSION.get("logged_in") else "⚪ Анонімно (без cookies)"
+        db_line = "🟢 PostgreSQL онлайн (порт 5433)" if database.is_postgres_available() else "🔴 PostgreSQL офлайн (не запущено — docker start instagram_postgres)"
         print("\nЯк почати роботу?")
         print(f"Поточний статус Instagram: {auth_status}")
+        print(f"Статус БД: {db_line}")
         print("1 - Ввести посилання на профіль Instagram або Threads (парсинг постів та коментарів)")
         print("2 - Авторизація через cookies (sessionid) або файл сесії [перед збором даних]")
         print("3 - Завантажити готові тестові дані (без очікування)")
@@ -1790,8 +1804,10 @@ def main():
         comm_len = len(df_comm) if df_comm is not None else 0
 
         auth_status = f"🟢 Авторизовано (@{CURRENT_SESSION['username']})" if CURRENT_SESSION.get("logged_in") else "⚪ Анонімно (без cookies)"
+        db_line = "🟢 PostgreSQL онлайн (порт 5433)" if database.is_postgres_available() else "🔴 PostgreSQL офлайн (не запущено — docker start instagram_postgres)"
         print("\n================ ГОЛОВНЕ МЕНЮ ================")
         print(f"Статус Instagram: {auth_status}")
+        print(f"Статус БД: {db_line}")
         print(f"У пам'яті: Профілів ({p_len}), Постів ({posts_len}), Коментарів ({comm_len})")
         print("1 - Вивести таблицю з коментарями")
         print("2 - Вивести таблицю з даними профілю та описом (біо)")

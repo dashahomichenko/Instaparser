@@ -523,7 +523,12 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
             progress(cur, total, "Threads", extra)
 
     print(f"\n[Перевірка] Перевіряємо наявність даних для @{username} (Threads) у базі PostgreSQL...")
-    db_prof, db_posts, db_comm = database.fetch_profile_from_db(username, platform=PLATFORM)
+    db_online = database.is_postgres_available()
+    if db_online:
+        db_prof, db_posts, db_comm = database.fetch_profile_from_db(username, platform=PLATFORM)
+    else:
+        db_prof, db_posts, db_comm = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        print("[БД] УВАГА: PostgreSQL не запущено (порт 5433 недоступний) — дані Threads НЕ читаються і НЕ зберігаються в базу (працюємо лише в пам'яті).")
 
     existing = {}
     if not db_posts.empty:
@@ -541,7 +546,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
 
     if existing:
         print(f"[БД] У базі знайдено {len(existing)} збережених постів. Підключаємося до Threads для оновлень...")
-    else:
+    elif db_online:
         print("[БД] Профіль у базі відсутній. Починаємо первинне завантаження з Threads...")
 
     prof_rows: list[dict] = []

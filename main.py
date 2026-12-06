@@ -580,12 +580,14 @@ def ask_platform() -> str:
     return "threads" if ans in ("2", "t", "threads", "тредс") else "instagram"
 
 
-def collect_profile(platform: str, target: str, max_posts: int | None):
+def collect_profile(platform: str, target: str, max_posts: int | None,
+                    progress_cb=None, should_stop=None):
     """Запускає збір для обраної платформи. Повертає (df_профіль, df_пости, df_коментарі)."""
     if platform == "threads":
         return threads_parser.get_or_sync_threads_profile(
-            target, max_posts=max_posts, max_comments=MAX_COMMENTS_PER_POST, progress=render_progress_bar)
-    return get_or_sync_profile(target, max_posts=max_posts)
+            target, max_posts=max_posts, max_comments=MAX_COMMENTS_PER_POST,
+            progress=progress_cb or render_progress_bar, should_stop=should_stop)
+    return get_or_sync_profile(target, max_posts=max_posts, progress_cb=progress_cb, should_stop=should_stop)
 
 
 def group_comments(df_comm: pd.DataFrame) -> dict:
@@ -601,6 +603,18 @@ def clean_xml_text(val) -> str:
         return ""
     text_val = str(val)
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text_val).strip()
+
+
+def format_duration(seconds: float) -> str:
+    """Форматує тривалість роботи у зрозумілий вигляд (наприклад, '1 хв 5 с')."""
+    secs = max(0, int(round(seconds)))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} год {m:02d} хв {s:02d} с"
+    if m:
+        return f"{m} хв {s} с"
+    return f"{s} с"
 
 
 def render_progress_bar(current: int, total: int | None = None, prefix: str = "Збір постів", extra: str = "", bar_length: int = 24):
@@ -754,7 +768,7 @@ def extract_public_comments_fallback(post) -> list[dict]:
     return extracted
 
 
-def get_or_sync_profile(url: str, max_posts: int | None = None):
+def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None, should_stop=None):
     """
     Розумна двостороння синхронізація з PostgreSQL:
     1. Перевіряє наявність даних у базі.
@@ -763,6 +777,8 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
        - Виявляє зміни в існуючих постах (зростання лайків, нові коментарі, редагування тексту) та оновлює їх.
     3. Якщо Instagram недоступний або лімітований (офлайн / 401 / 429) — плавно використовує збережені дані з PostgreSQL.
     """
+    t_start = time.time()
+    report_progress = progress_cb or render_progress_bar
     username = get_username(url)
     if not username:
         print("[Помилка] Не вдалося визначити нікнейм. Введіть нікнейм або посилання на профіль (не на пост).")
@@ -864,6 +880,8 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                             break
 
                         for it in items:
+                            if should_stop and should_stop():
+                                break
                             sc = str(it.get("code", "")).strip()
                             if not sc:
                                 continue
@@ -917,7 +935,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                                     consecutive_unchanged += 1
                                     status_label = "Актуальний"
 
-                            render_progress_bar(
+                            report_progress(
                                 current=processed_count,
                                 total=target_total,
                                 prefix="Синхронізація",
@@ -953,6 +971,9 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                             if max_posts is None and not DOWNLOAD_MEDIA and db_complete and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
                                 break
 
+                        if should_stop and should_stop():
+                            print("\n[Зупинка] Збір Instagram зупинено користувачем. Зібране збережено.")
+                            break
                         if max_posts is not None and processed_count >= max_posts:
                             break
                         if max_posts is None and not DOWNLOAD_MEDIA and db_complete and consecutive_unchanged >= 10 and len(existing_posts_map) >= 20:
@@ -991,6 +1012,9 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
             target_total = max_posts if max_posts is not None else total_media
 
             for post in profile.get_posts():
+                if should_stop and should_stop():
+                    print("\n[Зупинка] Збір Instagram зупинено користувачем. Зібране збережено.")
+                    break
                 sc = str(post.shortcode).strip()
                 likes = post.likes if post.likes is not None else 0
                 comm_cnt = post.comments if post.comments is not None else 0
@@ -1039,7 +1063,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
                         consecutive_unchanged += 1
                         status_label = "Актуальний"
 
-                render_progress_bar(
+                report_progress(
                     current=processed_count,
                     total=target_total,
                     prefix="Синхронізація",
@@ -1091,6 +1115,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
 
         if not db_posts.empty:
             print(f"[БД] Працюємо в автономному режимі: використовуємо збережені дані з бази PostgreSQL ({len(db_posts)} постів).")
+            print(f"  • Витрачено часу: {format_duration(time.time() - t_start)}")
             sliced_posts = db_posts.head(max_posts) if max_posts is not None else db_posts
             valid_scs = set(sliced_posts["shortcode"])
             sliced_comm = db_comm[db_comm["shortcode"].isin(valid_scs)] if not db_comm.empty else pd.DataFrame()
@@ -1117,6 +1142,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
         print(f"  • Отримано коментарів: {total_comments + len(new_comm_data)}")
     if new_posts_count == 0 and updated_posts_count == 0 and processed_count > 0:
         print(f"  • Усі перевірені публікації ({processed_count} шт.) в базі даних повністю актуальні.")
+    print(f"  • Витрачено часу: {format_duration(time.time() - t_start)}")
 
     # Отримуємо фінальні актуальні дані з PostgreSQL
     final_prof, final_posts, final_comm = database.fetch_profile_from_db(username)
@@ -1129,10 +1155,16 @@ def get_or_sync_profile(url: str, max_posts: int | None = None):
         return final_prof, final_posts, final_comm
 
     # Якщо PostgreSQL виявився недоступним — використовуємо таблиці в пам'яті
-    merged_prof = pd.concat([db_prof, df_new_prof], ignore_index=True).drop_duplicates(subset=["username"], keep="last")
-    merged_posts = pd.concat([db_posts, df_upsert_posts], ignore_index=True).drop_duplicates(subset=["shortcode"], keep="first")
-    merged_comm = pd.concat([db_comm, df_new_comm], ignore_index=True).drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
-    if max_posts is not None:
+    merged_prof = pd.concat([db_prof, df_new_prof], ignore_index=True)
+    if not merged_prof.empty and "username" in merged_prof.columns:
+        merged_prof = merged_prof.drop_duplicates(subset=["username"], keep="last")
+    merged_posts = pd.concat([db_posts, df_upsert_posts], ignore_index=True)
+    if not merged_posts.empty and "shortcode" in merged_posts.columns:
+        merged_posts = merged_posts.drop_duplicates(subset=["shortcode"], keep="first")
+    merged_comm = pd.concat([db_comm, df_new_comm], ignore_index=True)
+    if not merged_comm.empty and {"shortcode", "author", "comment_text"}.issubset(merged_comm.columns):
+        merged_comm = merged_comm.drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
+    if max_posts is not None and not merged_posts.empty:
         merged_posts = merged_posts.head(max_posts)
     return merged_prof, merged_posts, merged_comm
 
@@ -1282,12 +1314,29 @@ def _add_picture(doc, path: str, width_cm: float):
             pass
 
 
+def _sanitize_df_for_excel(df: pd.DataFrame) -> pd.DataFrame:
+    """Очищує DataFrame від XML-небезпечних символів та часових поясів перед експортом у Excel."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    clean_df = df.copy()
+    for col in clean_df.columns:
+        if pd.api.types.is_datetime64tz_dtype(clean_df[col]):
+            clean_df[col] = clean_df[col].dt.tz_localize(None)
+        elif clean_df[col].dtype == object:
+            clean_df[col] = clean_df[col].apply(
+                lambda v: clean_xml_text(v.replace(tzinfo=None) if hasattr(v, "tzinfo") and v.tzinfo is not None else v)
+                if isinstance(v, str) else (v.replace(tzinfo=None) if hasattr(v, "tzinfo") and v.tzinfo is not None else v)
+            )
+    return clean_df
+
+
 def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame,
-                fmt: str | None = None, folder: str | None = None):
+                fmt: str | None = None, folder: str | None = None) -> list[str]:
     """
     Експорт у Excel (.xlsx з 3 аркушами), CSV, Word (.docx) або PDF (.pdf),
-    де коментарі йдуть безпосередньо під своїм постом.
+    де фото йде на початку поста (перед посиланням, текстом і коментарями).
     Якщо fmt і folder передані (пакетний режим) — запитань не ставить.
+    Повертає список шляхів до створених файлів.
     """
     if fmt is None:
         print("\n--- ОБЕРІТЬ ФОРМАТ ЕКСПОРТУ ---")
@@ -1305,13 +1354,17 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
     platform = platform_label(df_prof)
     prefix = platform.lower()
     is_threads = platform == "Threads"  # фото/відео для Threads не завантажуються
+    created_files: list[str] = []
 
     if fmt == "1":
         excel_path = os.path.join(folder, f"{prefix}_data_{stem}.xlsx")
+        s_prof = _sanitize_df_for_excel(df_prof)
+        s_posts = _sanitize_df_for_excel(df_posts)
+        s_comm = _sanitize_df_for_excel(df_comm)
         with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
-            (df_prof if df_prof is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Профіль")
-            (df_posts if df_posts is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Пости")
-            (df_comm if df_comm is not None else pd.DataFrame()).to_excel(writer, index=False, sheet_name="Коментарі")
+            s_prof.to_excel(writer, index=False, sheet_name="Профіль")
+            s_posts.to_excel(writer, index=False, sheet_name="Пости")
+            s_comm.to_excel(writer, index=False, sheet_name="Коментарі")
 
             for sheet_name in writer.sheets:
                 worksheet = writer.sheets[sheet_name]
@@ -1320,9 +1373,13 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
                     col_letter = col[0].column_letter
                     worksheet.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 70)
 
-        (df_prof if df_prof is not None else pd.DataFrame()).to_csv(os.path.join(folder, f"profiles_{stem}.csv"), index=False, encoding="utf-8-sig")
-        (df_posts if df_posts is not None else pd.DataFrame()).to_csv(os.path.join(folder, f"posts_{stem}.csv"), index=False, encoding="utf-8-sig")
-        (df_comm if df_comm is not None else pd.DataFrame()).to_csv(os.path.join(folder, f"comments_{stem}.csv"), index=False, encoding="utf-8-sig")
+        prof_csv = os.path.join(folder, f"profiles_{stem}.csv")
+        posts_csv = os.path.join(folder, f"posts_{stem}.csv")
+        comm_csv = os.path.join(folder, f"comments_{stem}.csv")
+        s_prof.to_csv(prof_csv, index=False, encoding="utf-8-sig")
+        s_posts.to_csv(posts_csv, index=False, encoding="utf-8-sig")
+        s_comm.to_csv(comm_csv, index=False, encoding="utf-8-sig")
+        created_files.extend([excel_path, prof_csv, posts_csv, comm_csv])
         print(f"[OK] Таблиці збережено у теку: {os.path.abspath(folder)}")
 
     elif fmt in ("2", "3"):
@@ -1361,20 +1418,24 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
             for idx, r in enumerate(df_posts.to_dict("records"), start=1):
                 sc = str(r.get("shortcode", ""))
                 post_user = str(r.get("username", "") or (df_prof.iloc[0].get("username", "") if df_prof is not None and not df_prof.empty else ""))
-                p = doc.add_paragraph()
-                head_run = p.add_run(
-                    f"Пост #{idx} [{sc}] — Лайків: {r.get('likes', 0)} | Коментарів у пості: {r.get('comments_count', 0)}\n"
+                head_p = doc.add_paragraph()
+                head_run = head_p.add_run(
+                    f"Пост #{idx} [{sc}] — Лайків: {r.get('likes', 0)} | Коментарів у пості: {r.get('comments_count', 0)}"
                 )
                 head_run.bold = True
                 head_run.font.size = Pt(11)
-                p.add_run("Посилання: ").bold = True
-                p.add_run(f"{r.get('post_url', '')}\n")
-                p.add_run("Текст допису:\n").bold = True
-                p.add_run(clean_xml_text(r.get("post_caption", "")) or "(Без тексту)")
+
+                # За відгуком користувача: фото поста вставляємо на самому початку (перед текстом і коментарями)
                 if not is_threads:
                     _add_picture(doc, media_path(post_user, sc), 8.0)
                 if not is_threads and os.path.exists(media_path(post_user, sc, "mp4")):
                     doc.add_paragraph(f"Відео збережено окремо: {os.path.abspath(media_path(post_user, sc, 'mp4'))}")
+
+                p = doc.add_paragraph()
+                p.add_run("Посилання: ").bold = True
+                p.add_run(f"{r.get('post_url', '')}\n")
+                p.add_run("Текст допису:\n").bold = True
+                p.add_run(clean_xml_text(r.get("post_caption", "")) or "(Без тексту)")
 
                 post_comms = comm_by_post.get(sc, pd.DataFrame())
                 c_head = doc.add_paragraph()
@@ -1391,15 +1452,20 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
         doc.save(docx_path)
 
         if fmt == "2":
+            created_files.append(docx_path)
             print(f"[OK] Word-файл збережено: {os.path.abspath(docx_path)}")
         else:
             pdf_path = os.path.join(folder, f"{prefix}_report_{stem}.pdf")
             try:
                 from docx2pdf import convert
                 convert(docx_path, pdf_path)
+                created_files.append(pdf_path)
                 print(f"[OK] PDF-файл збережено: {os.path.abspath(pdf_path)}")
             except Exception as e:
+                created_files.append(docx_path)
                 print(f"[Увага] Не вдалося конвертувати у PDF ({e}). Збережено Word: {os.path.abspath(docx_path)}")
+
+    return created_files
 
 
 BATCH_PROGRESS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "batch_progress.json")
@@ -1498,6 +1564,8 @@ def run_batch_mode():
 
     progress = _load_batch_progress()
     done = set(progress.get("done", []))
+    done_by_fmt = {str(k): set(v) for k, v in (progress.get("done_by_fmt") or {}).items()}
+    fmt_done = done_by_fmt.setdefault(fmt, set())
 
     def _key(acc):
         # Instagram зберігається як раніше (просто нікнейм) — старий прогрес лишається чинним
@@ -1506,9 +1574,14 @@ def run_batch_mode():
     def _name(acc):
         return f"@{acc[1]}" + (" (Threads)" if acc[0] == "threads" else "")
 
-    todo = [a for a in accounts if _key(a) not in done]
+    def _persist_progress():
+        progress["done"] = sorted(done)
+        progress["done_by_fmt"] = {k: sorted(v) for k, v in done_by_fmt.items() if v}
+        _save_batch_progress(progress)
+
+    todo = [a for a in accounts if _key(a) not in fmt_done]
     if len(todo) < len(accounts):
-        if _ask_yes_no(f"{len(accounts) - len(todo)} акаунтів вже оброблено раніше. Пропустити їх?", True):
+        if _ask_yes_no(f"{len(accounts) - len(todo)} акаунтів вже експортовано в цей формат раніше. Пропустити їх?", True):
             pass
         else:
             todo = list(accounts)
@@ -1522,23 +1595,42 @@ def run_batch_mode():
             u = _name(acc)
             print(f"\n=========== [{n}/{len(todo)}] {u} ===========")
             t0 = time.time()
+            exported_from_db = False
             try:
-                df_p, df_ps, df_c = collect_profile(acc[0], acc[1], max_posts)
-                if df_ps is None or df_ps.empty:
-                    raise RuntimeError("не отримано жодного поста")
-                if fmt in ("1", "2", "3"):
-                    export_data(df_p, df_ps, df_c, fmt=fmt, folder=folder)
-                done.add(_key(acc))
-                progress["done"] = sorted(done)
-                _save_batch_progress(progress)
-                print(f"[Пакет] {u} готово за {int((time.time() - t0) // 60)} хв {int((time.time() - t0) % 60)} с: "
-                      f"постів {len(df_ps)}, коментарів {0 if df_c is None else len(df_c)}")
+                # Якщо профіль уже зібраний раніше (наприклад, у іншому форматі) і є в PostgreSQL —
+                # експортуємо новий формат миттєво з БД без повторного парсингу й очікувань
+                if fmt in ("1", "2", "3") and _key(acc) in done:
+                    db_p, db_ps, db_c = database.fetch_profile_from_db(acc[1], platform=acc[0])
+                    if db_ps is not None and not db_ps.empty:
+                        if max_posts is not None:
+                            db_ps = db_ps.head(max_posts)
+                            valid_scs = set(db_ps["shortcode"])
+                            db_c = db_c[db_c["shortcode"].isin(valid_scs)] if (db_c is not None and not db_c.empty) else pd.DataFrame()
+                        print(f"[БД] Миттєвий експорт із PostgreSQL без повторного збору ({len(db_ps)} постів)...")
+                        export_data(db_p, db_ps, db_c, fmt=fmt, folder=folder)
+                        fmt_done.add(_key(acc))
+                        _persist_progress()
+                        exported_from_db = True
+                        print(f"[Пакет] {u} експортовано з БД за {format_duration(time.time() - t0)}: "
+                              f"постів {len(db_ps)}, коментарів {0 if db_c is None else len(db_c)}")
+
+                if not exported_from_db:
+                    df_p, df_ps, df_c = collect_profile(acc[0], acc[1], max_posts)
+                    if df_ps is None or df_ps.empty:
+                        raise RuntimeError("не отримано жодного поста")
+                    if fmt in ("1", "2", "3"):
+                        export_data(df_p, df_ps, df_c, fmt=fmt, folder=folder)
+                    done.add(_key(acc))
+                    fmt_done.add(_key(acc))
+                    _persist_progress()
+                    print(f"[Пакет] {u} готово за {format_duration(time.time() - t0)}: "
+                          f"постів {len(df_ps)}, коментарів {0 if df_c is None else len(df_c)}")
             except KeyboardInterrupt:
                 raise
             except Exception as e:
                 failed.append(u)
                 print(f"[Пакет] {u} пропущено через помилку: {e}")
-            if n < len(todo):
+            if n < len(todo) and not exported_from_db:
                 pause = random.randint(15, 30)
                 print(f"[Пауза] Між акаунтами {pause} с...")
                 time.sleep(pause)
@@ -1547,10 +1639,34 @@ def run_batch_mode():
     finally:
         AUTO_CONFIRM_LARGE = False
 
-    total_min = int((time.time() - started) // 60)
-    print(f"\n[Пакет] Завершено за {total_min} хв. Успішно: {len(done & {_key(a) for a in accounts})}/{len(accounts)}.")
+    print(f"\n[Пакет] Завершено за {format_duration(time.time() - started)}. Успішно: {len(fmt_done & {_key(a) for a in accounts})}/{len(accounts)}.")
     if failed:
         print(f"[Пакет] З помилкою: {', '.join(failed)} — запустіть пакет ще раз, щоб повторити лише їх.")
+
+
+def load_profile_from_db_cli():
+    """Завантажує збережений профіль безпосередньо з PostgreSQL без мережевих запитів."""
+    profiles = database.list_profiles("all")
+    if not profiles:
+        print("\n[БД] У базі PostgreSQL поки немає збережених профілів.")
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    print("\n--- ЗБЕРЕЖЕНІ ПРОФІЛІ У POSTGRESQL ---")
+    for i, p in enumerate(profiles, 1):
+        plat_tag = "Threads" if p["platform"] == "threads" else "IG"
+        print(f"{i:>3}. [{plat_tag}] @{p['username']} — постів: {p['stored_posts']}, коментарів: {p['stored_comments']}")
+    ans = input("Введіть номер або нікнейм (Enter = скасувати): ").strip()
+    if not ans:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    chosen = None
+    if ans.isdigit() and 1 <= int(ans) <= len(profiles):
+        chosen = profiles[int(ans) - 1]
+    else:
+        clean = ans.lstrip("@").lower()
+        chosen = next((p for p in profiles if p["username"].lower() == clean), None)
+    if not chosen:
+        print("[Помилка] Профіль не знайдено.")
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    return database.fetch_profile_from_db(chosen["username"], platform=chosen["platform"])
 
 
 def _analysis_texts(df_posts: pd.DataFrame, df_comm: pd.DataFrame, source: str) -> list[str]:

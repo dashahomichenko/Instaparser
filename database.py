@@ -120,6 +120,24 @@ def init_db(db_url: str = DEFAULT_DB_URL):
         return False
 
 
+def _safe_int(val, default: int = 0) -> int:
+    """Безпечно конвертує число (включно з NaN/None/порожнім рядком) у int."""
+    if val is None:
+        return default
+    try:
+        if pd.isna(val):
+            return default
+    except Exception:
+        pass
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        return int(float(s))
+    except (TypeError, ValueError):
+        return default
+
+
 def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame,
                      db_url: str = DEFAULT_DB_URL, platform: str = "instagram"):
     """
@@ -142,8 +160,8 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
                 "u": u,
                 "fn": str(row.get("full_name", "") or ""),
                 "bio": str(row.get("bio", "") or ""),
-                "fol": int(row.get("followers", 0) or 0),
-                "pc": int(row.get("posts_count", 0) or 0),
+                "fol": _safe_int(row.get("followers")),
+                "pc": _safe_int(row.get("posts_count")),
                 "url": str(row.get("profile_url", "") or _profile_url(platform, u)),
             })
 
@@ -158,12 +176,12 @@ def save_to_postgres(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.
             pd_raw = row.get("post_date")
             pd_val = None
             if pd_raw is not None and not pd.isna(pd_raw) and str(pd_raw).strip() not in ("", "None", "NaT"):
-                pd_val = pd_raw
+                pd_val = pd_raw.to_pydatetime() if hasattr(pd_raw, "to_pydatetime") else pd_raw
             post_rows.append({
                 "sc": sc, "u": u or None,
                 "cap": str(row.get("post_caption", "") or ""),
-                "likes": int(row.get("likes", 0) or 0),
-                "cc": int(row.get("comments_count", 0) or 0),
+                "likes": _safe_int(row.get("likes")),
+                "cc": _safe_int(row.get("comments_count")),
                 "url": str(row.get("post_url", "") or _post_url(platform, sc, u)),
                 "pd": pd_val,
             })
@@ -274,33 +292,168 @@ def fetch_profile_from_db(username: str, db_url: str = DEFAULT_DB_URL, platform:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 
-def load_all_from_postgres(db_url: str = DEFAULT_DB_URL):
-    """Завантажує всі наявні дані з БД (усі профілі, пости та коментарі)."""
+def load_all_from_postgres(platform: str = "instagram", db_url: str = DEFAULT_DB_URL):
+    """Завантажує всі наявні дані з БД для instagram, threads або 'all'."""
     if not is_postgres_available(db_url):
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    init_db(db_url)
 
+    platforms = list(PLATFORM_PREFIX.keys()) if platform == "all" else [platform]
+    profs, posts, comms = [], [], []
     try:
         engine = get_engine(db_url)
         with engine.connect() as conn:
-            df_prof = pd.read_sql("SELECT * FROM profiles ORDER BY username", conn)
-            df_posts = pd.read_sql("SELECT * FROM posts ORDER BY post_date DESC NULLS LAST, shortcode DESC", conn)
-            df_comm = pd.read_sql("SELECT id, shortcode, author, comment_text FROM comments ORDER BY id", conn)
-            return df_prof, df_posts, df_comm
+            for plat in platforms:
+                t = _tables(plat)
+                df_p = pd.read_sql(f"SELECT * FROM {t['profiles']} ORDER BY username", conn)
+                df_ps = pd.read_sql(f"SELECT * FROM {t['posts']} ORDER BY post_date DESC NULLS LAST, shortcode DESC", conn)
+                df_c = pd.read_sql(f"SELECT id, shortcode, author, comment_text FROM {t['comments']} ORDER BY id", conn)
+                if not df_p.empty:
+                    df_p["platform"] = plat
+                if not df_ps.empty:
+                    df_ps["platform"] = plat
+                if not df_c.empty:
+                    df_c["platform"] = plat
+                profs.append(df_p)
+                posts.append(df_ps)
+                comms.append(df_c)
+        return (
+            pd.concat(profs, ignore_index=True) if profs else pd.DataFrame(),
+            pd.concat(posts, ignore_index=True) if posts else pd.DataFrame(),
+            pd.concat(comms, ignore_index=True) if comms else pd.DataFrame(),
+        )
     except Exception as e:
         print(f"[Помилка читання всієї БД]: {e}")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 
 def get_db_stats(db_url: str = DEFAULT_DB_URL):
-    """Повертає статистику по базі даних."""
+    """Повертає сумарну та поплатформну статистику по базі даних."""
+    empty_plat = {"profiles": 0, "posts": 0, "comments": 0}
     if not is_postgres_available(db_url):
-        return {"connected": False, "profiles": 0, "posts": 0, "comments": 0}
+        return {"connected": False, "profiles": 0, "posts": 0, "comments": 0,
+                "instagram": dict(empty_plat), "threads": dict(empty_plat)}
+    init_db(db_url)
+    try:
+        engine = get_engine(db_url)
+        out = {"connected": True, "profiles": 0, "posts": 0, "comments": 0}
+        with engine.connect() as conn:
+            for plat in PLATFORM_PREFIX:
+                t = _tables(plat)
+                p_cnt = int(conn.execute(text(f"SELECT COUNT(*) FROM {t['profiles']}")).scalar() or 0)
+                post_cnt = int(conn.execute(text(f"SELECT COUNT(*) FROM {t['posts']}")).scalar() or 0)
+                c_cnt = int(conn.execute(text(f"SELECT COUNT(*) FROM {t['comments']}")).scalar() or 0)
+                out[plat] = {"profiles": p_cnt, "posts": post_cnt, "comments": c_cnt}
+                out["profiles"] += p_cnt
+                out["posts"] += post_cnt
+                out["comments"] += c_cnt
+        return out
+    except Exception:
+        return {"connected": False, "profiles": 0, "posts": 0, "comments": 0,
+                "instagram": dict(empty_plat), "threads": dict(empty_plat)}
+
+
+def list_profiles(platform: str = "all", search: str = "", db_url: str = DEFAULT_DB_URL) -> list[dict]:
+    """Повертає перелік збережених профілів із кількістю зібраних постів і коментарів."""
+    if not is_postgres_available(db_url):
+        return []
+    init_db(db_url)
+
+    platforms = list(PLATFORM_PREFIX.keys()) if platform == "all" else [platform]
+    q = (search or "").strip().lower()
+    items: list[dict] = []
     try:
         engine = get_engine(db_url)
         with engine.connect() as conn:
-            p_cnt = conn.execute(text("SELECT COUNT(*) FROM profiles")).scalar() or 0
-            post_cnt = conn.execute(text("SELECT COUNT(*) FROM posts")).scalar() or 0
-            c_cnt = conn.execute(text("SELECT COUNT(*) FROM comments")).scalar() or 0
-        return {"connected": True, "profiles": p_cnt, "posts": post_cnt, "comments": c_cnt}
-    except Exception:
-        return {"connected": False, "profiles": 0, "posts": 0, "comments": 0}
+            for plat in platforms:
+                t = _tables(plat)
+                sql = f"""
+                    SELECT
+                        pr.username,
+                        pr.full_name,
+                        pr.bio,
+                        pr.followers,
+                        pr.posts_count,
+                        pr.profile_url,
+                        COALESCE(ps.stored_posts, 0) AS stored_posts,
+                        COALESCE(cm.stored_comments, 0) AS stored_comments,
+                        ps.latest_post_date
+                    FROM {t['profiles']} pr
+                    LEFT JOIN (
+                        SELECT username, COUNT(*) AS stored_posts, MAX(post_date) AS latest_post_date
+                        FROM {t['posts']}
+                        GROUP BY username
+                    ) ps ON LOWER(ps.username) = LOWER(pr.username)
+                    LEFT JOIN (
+                        SELECT p.username, COUNT(c.id) AS stored_comments
+                        FROM {t['comments']} c
+                        JOIN {t['posts']} p ON p.shortcode = c.shortcode
+                        GROUP BY p.username
+                    ) cm ON LOWER(cm.username) = LOWER(pr.username)
+                    ORDER BY pr.username
+                """
+                rows = conn.execute(text(sql)).mappings().all()
+                for r in rows:
+                    uname = str(r["username"] or "")
+                    fname = str(r["full_name"] or "")
+                    if q and q not in uname.lower() and q not in fname.lower():
+                        continue
+                    lp = r["latest_post_date"]
+                    items.append({
+                        "username": uname,
+                        "platform": plat,
+                        "full_name": fname,
+                        "bio": str(r["bio"] or ""),
+                        "followers": int(r["followers"] or 0),
+                        "posts_count": int(r["posts_count"] or 0),
+                        "stored_posts": int(r["stored_posts"] or 0),
+                        "stored_comments": int(r["stored_comments"] or 0),
+                        "latest_post_date": lp.isoformat() if hasattr(lp, "isoformat") else (str(lp) if lp else None),
+                        "profile_url": str(r["profile_url"] or _profile_url(plat, uname)),
+                    })
+        return items
+    except Exception as e:
+        print(f"[Помилка списку профілів БД]: {e}")
+        return []
+
+
+def delete_profile(username: str, platform: str = "instagram", db_url: str = DEFAULT_DB_URL) -> tuple[bool, str]:
+    """Видаляє профіль (та каскадно його пости й коментарі) з PostgreSQL."""
+    if not is_postgres_available(db_url):
+        return False, "PostgreSQL недоступний."
+    init_db(db_url)
+    t = _tables(platform)
+    clean_u = (username or "").strip().lstrip("@").lower()
+    if not clean_u:
+        return False, "Порожній нікнейм."
+    try:
+        with get_engine(db_url).begin() as conn:
+            res = conn.execute(
+                text(f"DELETE FROM {t['profiles']} WHERE LOWER(username) = :u"),
+                {"u": clean_u},
+            )
+            if res.rowcount:
+                return True, f"Профіль @{clean_u} ({platform}) видалено з БД."
+            return False, f"Профіль @{clean_u} ({platform}) не знайдено в БД."
+    except Exception as e:
+        return False, f"Помилка видалення з БД: {e}"
+
+
+def check_profiles_in_db(accounts: list[tuple[str, str]], db_url: str = DEFAULT_DB_URL) -> dict[tuple[str, str], dict]:
+    """Перевіряє список (platform, username) у БД без повторного скачування."""
+    result: dict[tuple[str, str], dict] = {
+        (plat, u.strip().lstrip("@").lower()): {"in_db": False, "stored_posts": 0, "stored_comments": 0}
+        for plat, u in accounts if u
+    }
+    if not result or not is_postgres_available(db_url):
+        return result
+    stored = {(p["platform"], p["username"].lower()): p for p in list_profiles("all", db_url=db_url)}
+    for key in list(result.keys()):
+        if key in stored:
+            p = stored[key]
+            result[key] = {
+                "in_db": True,
+                "stored_posts": p["stored_posts"],
+                "stored_comments": p["stored_comments"],
+            }
+    return result

@@ -10,16 +10,16 @@ from gui import service
 from gui.layout import (C, alert, badge, btn, confirm_scrape_without_login, label_caps, page_frame,
                         platform_tag, profile_href)
 
-EXPORT_FORMATS = {"1": "Excel .xlsx (3 sheets) + CSV", "2": "Word .docx (comments under each post)", "3": "PDF .pdf"}
+EXPORT_FORMATS = {"1": "Excel + CSV", "2": "Word", "3": "PDF"}
 EXTENSIONS = {"1": "xlsx", "2": "docx", "3": "pdf"}
 POSTS_PAGE = 20
 COMMENTS_SHOWN = 4
 COMMENTS_TABLE_MAX = 500
 
 
-@ui.page("/report", title="Instaparser · Word report")
+@ui.page("/report", title="Instaparser · Reports")
 def report_page():
-    """'Word Reports' in the sidebar: the export panel of the current profile."""
+    """'Reports' in the sidebar: the export panel of the current profile."""
     cur = service.STATE.get("current")
     if not cur:
         return RedirectResponse("/profiles")
@@ -67,8 +67,7 @@ class ProfileDetailView:
             return
         if d is None:
             ui.label(f"No data for @{self.username} yet.").classes("text-[32px] leading-10 font-bold")
-            ui.label("Scrape the profile first; it shows up here when it is in the database.").classes(
-                "text-[#aaa7ae]")
+            ui.label("Scrape it first.").classes("text-[#aaa7ae]")
             btn("Go to Home", "home", "primary", lambda: ui.navigate.to("/?step=1")).classes("self-start")
             return
         self.header(d)
@@ -137,7 +136,7 @@ class ProfileDetailView:
             for i, p in enumerate(posts[:self.limit], 1):
                 self.post_block(i, p, d["platform"])
             if len(posts) > self.limit:
-                btn(f"Show more posts ({len(posts) - self.limit:,} left)", "expand_more", "ghost",
+                btn("Show more posts", "expand_more", "ghost",
                     self.more_posts).classes("self-center mt-3")
 
     def more_posts(self):
@@ -254,7 +253,7 @@ class ProfileDetailView:
     def export_panel(self, d: dict):
         with ui.column().classes("w-full gap-3"):
             ui.label("Export").classes("text-[22px] font-semibold")
-            fmt = ui.radio(EXPORT_FORMATS, value="2").props("color=accent")
+            fmt = ui.radio(EXPORT_FORMATS, value=service.STATE.get("export_fmt") or "2").props("color=accent")
             folder = ui.input("Folder", value=service.STATE.get("export_folder") or service.EXPORT_DIR).props(
                 "outlined dark color=accent").classes("w-full")
             with folder.add_slot("prepend"):
@@ -269,12 +268,10 @@ class ProfileDetailView:
 
             preview()
             fmt.on_value_change(preview)
-            ui.label("Post photos are included in Word if they were downloaded during scraping.").classes(
-                "text-[13px] text-[#aaa7ae]")
 
             async def export():
                 target = (folder.value or "").strip() or service.EXPORT_DIR
-                service.STATE["export_folder"] = target
+                service.STATE["export_folder"], service.STATE["export_fmt"] = target, fmt.value
                 service.save_state()
                 button.props("loading")
                 try:
@@ -288,7 +285,7 @@ class ProfileDetailView:
                 if not files:
                     ui.notify("Nothing was exported.", type="warning")
                     return
-                ui.notify(f"Saved {len(files)} file(s) to {os.path.dirname(os.path.abspath(files[0]))}",
+                ui.notify(f"Saved to {os.path.dirname(os.path.abspath(files[0]))}",
                           type="positive", multi_line=True)
                 saved.clear()
                 with saved:
@@ -304,8 +301,7 @@ class ProfileDetailView:
     def import_panel(self, d: dict):
         with ui.column().classes("w-full gap-3"):
             ui.label("Import comments").classes("text-[22px] font-semibold")
-            ui.label("Import from .csv, .xlsx, or .json without signing in. Encoding is detected automatically.").classes(
-                "text-[13px] text-[#aaa7ae]")
+            ui.label("From a .csv, .xlsx or .json file.").classes("text-[13px] text-[#aaa7ae]")
             chosen = ui.label("").classes("text-[13px] text-[#a6b7c0]")
             chosen.set_visibility(False)
 
@@ -319,7 +315,7 @@ class ProfileDetailView:
                                          'color=transparent text-color=grey-5').classes(
                 "w-full").style(f"border:1px dashed {C['line']}; background:{C['void']}")
             first = d["posts"][0]["shortcode"] if d["posts"] else ""
-            code = ui.input("Post code (used when the file has no post column)", value=first).props(
+            code = ui.input("Post code", value=first).props(
                 "outlined dark color=accent").classes("w-full")
             with code.add_slot("prepend"):
                 ui.icon("link", size="18px")
@@ -345,18 +341,14 @@ class ProfileDetailView:
         auth = service.auth_status()
         if self.platform == "threads":
             if auth["threads"]["logged_in"]:
-                alert("Session active", "Threads login is saved in the browser profile: full posts and reply threads "
-                      "are collected.", "info", "verified_user")
+                alert("Signed in to Threads", "", "info", "verified_user")
             else:
-                alert("Not signed in to Threads", "Only a few recent posts load without replies. Sign in from the "
-                      "account card at the bottom left.", "warning", "warning")
+                alert("Not signed in to Threads", "Only a few recent posts will load.", "warning", "warning")
         elif auth["instagram"]["logged_in"]:
             who = f"@{auth['instagram']['username']}" if auth["instagram"].get("username") else "your account"
-            alert("Session active", f"Cookies for {who} connected. Comments from public posts are fetched via REST API.",
-                  "info", "verified_user")
+            alert(f"Signed in as {who}", "", "info", "verified_user")
         else:
-            alert("Not signed in to Instagram", "Some comments may be hidden and limits trigger sooner. Sign in from "
-                  "the account card at the bottom left.", "warning", "warning")
+            alert("Not signed in to Instagram", "Some comments may be hidden.", "warning", "warning")
 
     # ------------------------------------------------------------------ sync
     async def sync_now(self):
@@ -369,7 +361,7 @@ class ProfileDetailView:
             ui.notify(str(e), type="warning")
             return
         self.syncing = True
-        ui.notify(f"Syncing @{acc['username']}… The log is on the Home page.", type="info")
+        ui.notify(f"Updating @{acc['username']}…", type="info")
         self.watch_sync()
 
     def watch_sync(self):

@@ -2,7 +2,6 @@
 
 No network or database access here, so everything is easy to unit-test.
 """
-import random
 import re
 from collections import Counter
 from datetime import datetime
@@ -110,55 +109,8 @@ def parse_post_url(text: str) -> tuple[str | None, str]:
     return None, ""
 
 
-def looks_like_bot(author: str, text: str, text_authors: dict) -> bool:
-    """Simple bot heuristics: long digit runs in the username, or the same text posted by 3+ accounts."""
-    if re.search(r"\d{5,}", author or ""):
-        return True
-    key = re.sub(r"\s+", " ", (text or "").strip().lower())
-    return bool(key) and len(text_authors.get(key, ())) >= 3
-
-
-def giveaway_pool(comments: list[dict], required_word: str = "", min_tags: int = 0,
-                  one_per_user: bool = True, filter_bots: bool = True) -> list[dict]:
-    """Comments that satisfy the rules. Each item: {'author', 'comment_text'}. Order is deterministic."""
-    text_authors: dict[str, set] = {}
-    for c in comments:
-        key = re.sub(r"\s+", " ", str(c.get("comment_text", "")).strip().lower())
-        text_authors.setdefault(key, set()).add(str(c.get("author", "")))
-
-    word = (required_word or "").strip().lower()
-    pool = []
-    for c in comments:
-        author = str(c.get("author", "") or "").strip()
-        text = str(c.get("comment_text", "") or "")
-        if not author:
-            continue
-        if word and word not in text.lower():
-            continue
-        if min_tags and len(set(nlp_engine.extract_mentions(text)) - {author.lower()}) < min_tags:
-            continue
-        if filter_bots and looks_like_bot(author, text, text_authors):
-            continue
-        pool.append({"author": author, "comment_text": text})
-
-    pool.sort(key=lambda c: (c["author"].lower(), c["comment_text"]))
-    if one_per_user:
-        seen, unique = set(), []
-        for c in pool:
-            if c["author"].lower() not in seen:
-                seen.add(c["author"].lower())
-                unique.append(c)
-        pool = unique
-    return pool
-
-
-def draw_winner(pool: list[dict], seed: str, exclude: set[str] | None = None) -> dict | None:
-    """Reproducible draw: the same pool and seed always give the same winner."""
-    exclude = {e.lower() for e in (exclude or set())}
-    candidates = [c for c in pool if c["author"].lower() not in exclude]
-    if not candidates:
-        return None
-    return random.Random(seed).choice(candidates)
+# The giveaway rules and draw live in the shared core (giveaway.py), also used by the console menu
+from giveaway import draw_winner, giveaway_pool, looks_like_bot  # noqa: E402,F401
 
 
 # ---------------------------------------------------------------- sign-in, import, batch, text analysis
@@ -218,25 +170,32 @@ def batch_key(platform: str, username: str) -> str:
 
 
 def analyze_texts(texts, top_lemmas: int = 25, top_pairs: int = 15, top_mentions: int = 10,
-                  cloud_size: int = 100) -> dict:
+                  cloud_size: int = 100, progress: dict | None = None) -> dict:
     """
     One pass over the texts: lemma and word-pair (bigram) frequencies and @mentions,
     with the same lemmatizer and stopwords as the console analysis.
     """
-    words, pairs, mentions = Counter(), Counter(), Counter()
+    words, mentions = Counter(), Counter()
+    pairs = nlp_engine.PhraseCounter()  # counted by lemma, shown as people wrote them
     count = 0
-    for text in texts:
+    if progress is not None:
+        progress.update(stage="counting", done=0, total=len(texts))
+    for i, text in enumerate(texts):
+        if progress is not None and i % 5000 == 0:
+            progress["done"] = i
         if not isinstance(text, str) or not text.strip():
             continue
-        count += 1
-        lemmas = nlp_engine.lemmatize_text(text)
-        words.update(lemmas)
-        pairs.update(f"{a} {b}" for a, b in zip(lemmas, lemmas[1:]))
         mentions.update(nlp_engine.extract_mentions(text))
+        if not nlp_engine.is_stats_language(text):  # words are counted for Ukrainian and English only
+            continue
+        count += 1
+        runs = nlp_engine._word_runs(text)
+        words.update(lemma for run in runs for lemma, _ in run)
+        pairs.add_runs(runs)
     return {
         "texts": count,
         "unique_lemmas": len(words),
-        "pairs_2plus": sum(1 for n in pairs.values() if n >= 2),
+        "pairs_2plus": sum(1 for n in pairs.counts.values() if n >= 2),
         "mentioned_accounts": len(mentions),
         "mentions_total": sum(mentions.values()),
         "lemmas": words.most_common(top_lemmas),

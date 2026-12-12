@@ -116,7 +116,7 @@ def init_db(db_url: str = DEFAULT_DB_URL):
         _INITIALIZED.add(db_url)
         return True
     except Exception as e:
-        print(f"[Помилка ініціалізації БД]: {e}")
+        print(f"Помилка ініціалізації БД: {e}")
         return False
 
 
@@ -288,7 +288,7 @@ def fetch_profile_from_db(username: str, db_url: str = DEFAULT_DB_URL, platform:
 
             return df_prof, df_posts, df_comm
     except Exception as e:
-        print(f"[Помилка читання з БД]: {e}")
+        print(f"Помилка читання з БД: {e}")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 
@@ -323,7 +323,7 @@ def load_all_from_postgres(platform: str = "instagram", db_url: str = DEFAULT_DB
             pd.concat(comms, ignore_index=True) if comms else pd.DataFrame(),
         )
     except Exception as e:
-        print(f"[Помилка читання всієї БД]: {e}")
+        print(f"Помилка читання всієї БД: {e}")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 
@@ -351,6 +351,17 @@ def get_db_stats(db_url: str = DEFAULT_DB_URL):
     except Exception:
         return {"connected": False, "profiles": 0, "posts": 0, "comments": 0,
                 "instagram": dict(empty_plat), "threads": dict(empty_plat)}
+
+
+def get_db_size(db_url: str = DEFAULT_DB_URL) -> int | None:
+    """Розмір бази на диску в байтах (None, якщо PostgreSQL недоступна)."""
+    if not is_postgres_available(db_url):
+        return None
+    try:
+        with get_engine(db_url).connect() as conn:
+            return int(conn.execute(text("SELECT pg_database_size(current_database())")).scalar() or 0)
+    except Exception:
+        return None
 
 
 def list_profiles(platform: str = "all", search: str = "", db_url: str = DEFAULT_DB_URL) -> list[dict]:
@@ -413,7 +424,7 @@ def list_profiles(platform: str = "all", search: str = "", db_url: str = DEFAULT
                     })
         return items
     except Exception as e:
-        print(f"[Помилка списку профілів БД]: {e}")
+        print(f"Помилка списку профілів БД: {e}")
         return []
 
 
@@ -457,3 +468,87 @@ def check_profiles_in_db(accounts: list[tuple[str, str]], db_url: str = DEFAULT_
                 "stored_comments": p["stored_comments"],
             }
     return result
+
+
+def find_author_comments(author: str, db_url: str = DEFAULT_DB_URL) -> pd.DataFrame:
+    """
+    Усі коментарі автора в базі — в усіх зібраних профілях Instagram і Threads (для досьє).
+    Колонки: platform, profile, shortcode, post_date, comment_text. Порожня таблиця, якщо БД офлайн.
+    """
+    cols = ["platform", "profile", "shortcode", "post_date", "comment_text"]
+    if not is_postgres_available(db_url):
+        return pd.DataFrame(columns=cols)
+    init_db(db_url)
+    clean_a = author.strip().lstrip("@").lower()
+    frames = []
+    try:
+        with get_engine(db_url).connect() as conn:
+            for plat in PLATFORM_PREFIX:
+                t = _tables(plat)
+                df = pd.read_sql(
+                    text(f"SELECT p.username AS profile, c.shortcode, p.post_date, c.comment_text "
+                         f"FROM {t['comments']} c JOIN {t['posts']} p ON p.shortcode = c.shortcode "
+                         f"WHERE LOWER(c.author) = :a ORDER BY p.post_date DESC NULLS LAST"),
+                    conn, params={"a": clean_a})
+                if not df.empty:
+                    df.insert(0, "platform", plat)
+                    frames.append(df)
+    except Exception as e:
+        print(f"Помилка пошуку автора в БД: {e}")
+        return pd.DataFrame(columns=cols)
+    return pd.concat(frames, ignore_index=True)[cols] if frames else pd.DataFrame(columns=cols)
+
+
+def fetch_captions(profiles: list[tuple[str, str]] | None = None, db_url: str = DEFAULT_DB_URL) -> list[str]:
+    """Описи постів кількох профілів: profiles — список (платформа, нікнейм), None — усі профілі бази."""
+    if not is_postgres_available(db_url):
+        return []
+    init_db(db_url)
+    captions: list[str] = []
+    with get_engine(db_url).connect() as conn:
+        for plat in PLATFORM_PREFIX:
+            sql = f"SELECT post_caption FROM {_tables(plat)['posts']}"
+            params = {}
+            if profiles is not None:
+                users = [u.strip().lstrip("@").lower() for p, u in profiles if p == plat]
+                if not users:
+                    continue
+                sql += " WHERE LOWER(username) = ANY(:users)"
+                params["users"] = users
+            captions += [c for c in conn.execute(text(sql), params).scalars() if c and c.strip()]
+    return captions
+
+
+def fetch_comments_for_search(profiles: list[tuple[str, str]] | None = None, db_url: str = DEFAULT_DB_URL) -> pd.DataFrame:
+    """
+    Коментарі для пошуку по кількох профілях: profiles — список (платформа, нікнейм), None — усі профілі бази.
+    Колонки: platform, profile, id, shortcode, author, comment_text. Порожня таблиця, якщо БД офлайн.
+    """
+    cols = ["platform", "profile", "id", "shortcode", "author", "comment_text"]
+    if not is_postgres_available(db_url):
+        return pd.DataFrame(columns=cols)
+    init_db(db_url)
+    wanted: dict[str, list[str]] = {}
+    for plat, user in profiles or []:
+        wanted.setdefault(plat, []).append(user.strip().lstrip("@").lower())
+    frames = []
+    try:
+        with get_engine(db_url).connect() as conn:
+            for plat in PLATFORM_PREFIX:
+                if profiles is not None and plat not in wanted:
+                    continue
+                t = _tables(plat)
+                sql = (f"SELECT p.username AS profile, c.id, c.shortcode, c.author, c.comment_text "
+                       f"FROM {t['comments']} c JOIN {t['posts']} p ON p.shortcode = c.shortcode")
+                params = {}
+                if profiles is not None:
+                    sql += " WHERE LOWER(p.username) = ANY(:users)"
+                    params["users"] = wanted[plat]
+                df = pd.read_sql(text(sql + " ORDER BY c.id"), conn, params=params)
+                if not df.empty:
+                    df.insert(0, "platform", plat)
+                    frames.append(df)
+    except Exception as e:
+        print(f"Помилка читання коментарів для пошуку: {e}")
+        return pd.DataFrame(columns=cols)
+    return pd.concat(frames, ignore_index=True)[cols] if frames else pd.DataFrame(columns=cols)

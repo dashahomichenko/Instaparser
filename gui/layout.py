@@ -1,4 +1,5 @@
 """Shared look and building blocks: palette, sidebar, badges, platform tags, section frame."""
+import webbrowser
 from contextlib import contextmanager
 
 from nicegui import app, background_tasks, run, ui
@@ -24,18 +25,14 @@ NAV = [
     ("MAIN", [("Home", "home", "/"), ("Profiles", "person", "/profiles")]),
     ("COLLECT", [("Batch Mode", "link", "/batch"), ("Scraping", "play_arrow", "/?step=2")]),
     ("ANALYSIS", [("Text Analysis", "title", "/analysis"), ("BM25 Search", "search", "/search"),
-                  ("Mention Graph", "hub", None), ("Giveaway", "redeem", "/?step=3")]),
-    ("EXPORT", [("Word Reports", "download", "/report"), ("Database", "storage", None)]),
+                  ("Mention Graph", "hub", "/mentions"), ("Giveaway", "redeem", "/?step=3")]),
+    ("EXPORT", [("Reports", "download", "/report"), ("Database", "storage", "/database")]),
 ]
 
 
 def setup_theme():
     app.colors(primary="#884879", secondary="#362b40", accent=C["magenta"], dark=C["s1"], dark_page=C["void"],
                positive="#aabdac", negative="#ff7d8c", warning="#f5cd6b", info=C["teal"])
-
-
-def coming_soon(what: str = "This page"):
-    ui.notify(f"{what} is coming in a future update.", type="info", position="top")
 
 
 def label_caps(text: str, size: str = "text-[13px]"):
@@ -100,6 +97,7 @@ def sidebar(active: str):
 
         ui.space()
         _sidebar_status()
+        _job_watch()
 
 
 def _nav_counts() -> dict:
@@ -109,14 +107,9 @@ def _nav_counts() -> dict:
     return counts
 
 
-def _nav_item(title: str, icon: str, target: str | None, selected: bool, count=None):
-    def go():
-        if target:
-            ui.navigate.to(target)
-        else:
-            coming_soon(title)
-
-    row = ui.row().classes("w-full items-center gap-3 px-3 py-2.5 cursor-pointer no-wrap relative").on("click", go)
+def _nav_item(title: str, icon: str, target: str, selected: bool, count=None):
+    row = ui.row().classes("w-full items-center gap-3 px-3 py-2.5 cursor-pointer no-wrap relative").on(
+        "click", lambda: ui.navigate.to(target))
     if selected:
         row.classes("bg-[#302a37]").style(f"box-shadow: inset 2px 0 0 {C['magenta']}")
     else:
@@ -130,8 +123,6 @@ def _nav_item(title: str, icon: str, target: str | None, selected: bool, count=N
                 ov = await run.io_bound(service.overview)
                 count_label.set_text(str(ov["profiles"]))
             ui.timer(0.1, load_count, once=True)
-        if not target:
-            ui.tooltip("Coming soon")
 
 
 def db_status(prefix: str = "PostgreSQL", classes: str = "text-[13px]"):
@@ -164,9 +155,8 @@ def db_status(prefix: str = "PostgreSQL", classes: str = "text-[13px]"):
     def ask_download():
         with label.parent_slot.parent, ui.dialog() as dialog, ui.card().classes("bg-[#28232e] gap-4 p-6 w-[460px]"):
             ui.label("Download PostgreSQL?").classes("text-lg font-semibold")
-            ui.label(f"Docker was not found on this computer. Instaparser can download PostgreSQL "
-                     f"(about {service.db_launcher.db_portable.SIZE_MB} MB, from Maven Central) into its "
-                     f"postgres_local folder and run it from there. It starts as a new, empty database.").classes(
+            ui.label(f"Docker is not installed. The app can download PostgreSQL, about "
+                     f"{service.db_launcher.db_portable.SIZE_MB} MB, and run it here. The new database is empty.").classes(
                 "text-[13px] text-[#aaa7ae]")
             with ui.row().classes("w-full justify-end gap-2"):
                 btn("Cancel", None, "ghost", dialog.close)
@@ -192,7 +182,7 @@ def db_status(prefix: str = "PostgreSQL", classes: str = "text-[13px]"):
             ui.notify(job.error, type="negative", multi_line=True, timeout=10000)
             background_tasks.create(refresh(), name="db-status")
         elif job.unsaved:
-            ui.notify(f"Database connected, but {job.unsaved} profile(s) from this session could not be saved.",
+            ui.notify(f"Database connected, but {job.unsaved} profiles could not be saved.",
                       type="warning")
             background_tasks.create(refresh(), name="db-status")
         else:
@@ -208,7 +198,7 @@ def _sidebar_status():
     db_status(classes="text-[13px] font-mono")
     with ui.row().classes("w-full items-center gap-3 p-3 rounded no-wrap cursor-pointer").style(
             f"background:{C['s2']}; border:1px solid {C['line']}").on(
-            "click", lambda: ui.navigate.to("/signin")):
+            "click", lambda: ui.navigate.to("/settings")):
         with ui.element("div").classes("relative shrink-0"):
             with ui.element("div").classes("flex items-center justify-center").style(
                     f"width:28px; height:28px; background:{C['magenta']}"):
@@ -219,7 +209,7 @@ def _sidebar_status():
             name = ui.label("My Profile").classes("text-[15px] font-medium text-[#d5d3d6] truncate")
             sub = ui.label("…").classes("text-[13px] text-[#aaa7ae] truncate")
         ui.icon("tune", size="18px").classes("text-[#aaa7ae]")
-        ui.tooltip("Sign-in settings")
+        ui.tooltip("Settings")
 
     async def refresh():
         ov = await run.io_bound(service.overview)
@@ -232,6 +222,131 @@ def _sidebar_status():
 
     ui.timer(0.1, refresh, once=True)
     ui.timer(15, refresh)
+
+
+# ---------------------------------------------------------------- questions and notices from the running scrape
+BLOCK_NOTICES = {  # Figma dialogs "Instagram checkpoint", "Session expired" and "Temporary block"
+    "checkpoint": ("Check required", "Instagram wants you to confirm the login",
+                   "Instagram is asking to verify {who}. Confirm it in your browser, then try again.",
+                   ["Collection from Instagram is paused", "Everything collected so far is saved"],
+                   [("Open instagram.com", "open_in_new", "secondary", "open"), ("Try again", "refresh", "primary", "retry")]),
+    "login": ("Session expired", "Your Instagram session no longer works",
+              "The saved session for {who} was rejected. Sign in again to continue.",
+              ["Collection from Instagram is stopped", "Everything collected so far is saved"],
+              [("Use sessionid", "key", "secondary", "signin"), ("Sign in again", "person_outline", "primary", "signin")]),
+    "rate_limit": ("Rate limited", "Instagram is blocking requests for now",
+                   "Requests from {who} are temporarily blocked. Try again in a few hours.",
+                   ["Collection from Instagram is stopped", "Saved profiles can still be opened and exported"],
+                   [("Open saved profiles", "person_outline", "secondary", "profiles"), ("OK", "check", "primary", None)]),
+}
+
+
+def _job_watch():
+    """The scrape asks about big profiles and reports Instagram blocks on whatever page is open."""
+    holder = ui.element("div")
+    shown: set[str] = set()
+
+    def check():
+        job = service.JOB
+        if job is None:
+            return
+        q, a = job.question, job.alert
+        if q and q["id"] not in shown:
+            shown.add(q["id"])
+            background_tasks.create(_ask_large_download(holder, job, q), name="large-download")
+        if a and not a.get("seen") and a["id"] not in shown and a["kind"] in BLOCK_NOTICES:
+            shown.add(a["id"])
+            background_tasks.create(_show_block(holder, job, a), name="instagram-block")
+
+    ui.timer(1.0, check)
+
+
+async def _ask_large_download(holder, job, q: dict):
+    """Figma "Large download": download all posts of a big profile, or only this many?"""
+    fields = {}
+
+    def amount():
+        ui.label("Or collect this many posts").classes("text-[13px] text-[#aaa7ae]")
+        fields["n"] = ui.number(value=q["default"], min=1, step=50, precision=0).props(
+            "outlined dark color=accent").classes("w-full")
+        with fields["n"].add_slot("prepend"):
+            ui.icon("filter_alt", size="18px")
+
+    with holder:
+        dialog = notice("Large download", f"Download all {q['posts']:,} posts of @{q['username']}?",
+                        "That is a lot of posts. Collection will take a long time and Instagram may block requests.",
+                        content=amount, cancel="Cancel",
+                        actions=[("Use this number", "play_arrow", "secondary", "number"),
+                                 ("Download all", "download", "primary", "all")])
+        dialog.props("persistent")
+        with dialog:
+            ui.timer(0.5, lambda: dialog.submit("answered") if job.question is not q else None)
+    answer = await dialog
+    dialog.delete()
+    if answer == "answered" or job.question is not q:
+        return  # answered in another window, or the scrape was stopped
+    if answer == "all":
+        job.answer_question("all")
+    elif answer == "number":
+        job.answer_question(int(fields["n"].value or q["default"]))
+    else:
+        job.answer_question("stop")
+        ui.notify("Scraping stopped.", type="info")
+
+
+async def _show_block(holder, job, a: dict):
+    tag, title, text, lines, actions = BLOCK_NOTICES[a["kind"]]
+    who = f"@{a['username']}" if a.get("username") else "your account"
+    with holder:
+        dialog = notice(tag, title, text.format(who=who), lines + [f"Instagram reply: {a['reply']}"], actions)
+    answer = await dialog
+    a["seen"] = True
+    dialog.delete()
+    if answer == "open":
+        webbrowser.open("https://www.instagram.com/")
+    elif answer == "signin":
+        ui.navigate.to("/signin")
+    elif answer == "profiles":
+        ui.navigate.to("/profiles")
+    elif answer == "retry":
+        if job.active:
+            ui.notify("Wait until the current run ends, then try again.", type="warning")
+            return
+        accounts = service.blocked_accounts(job)
+        try:
+            service.start_scrape(accounts, job.options, remember=False)
+        except RuntimeError as e:
+            ui.notify(str(e), type="warning")
+            return
+        ui.notify(f"Trying {len(accounts)} accounts again…", type="info")
+        ui.navigate.to("/batch" if job.options.get("batch") else "/?step=2")
+
+
+def notice(tag: str, title: str, text: str = "", lines=(), actions=(), cancel: str = "Close", content=None):
+    """
+    Dialog from the Figma "Dialogs" page: red tag, title, text, a dark red box of short facts, then buttons.
+    actions: (text, icon, kind, value). `await dialog` gives the value of the clicked button, None for cancel.
+    """
+    with ui.dialog() as dialog, ui.card().classes("bg-[#28232e] gap-5 p-7 w-[600px] max-w-[600px]"):
+        with ui.row().classes("items-center gap-2.5"):
+            ui.element("div").classes("rounded-full").style("width:10px; height:10px; background:#ff7d8c")
+            ui.label(tag.upper()).classes("text-[13px] font-bold text-[#ff7d8c]")
+        ui.label(title).classes("text-[22px] font-semibold")
+        if text:
+            ui.label(text).classes("text-base text-[#aaa7ae]")
+        if lines:
+            with ui.column().classes("w-full gap-2.5 px-4 py-3.5").style("background:#280003; border:1px solid #6b1420"):
+                for line in lines:
+                    ui.label(line).classes("text-[13px] text-[#d5d3d6]")
+        if content:
+            with ui.column().classes("w-full gap-2"):
+                content()
+        with ui.row().classes("w-full items-center gap-2.5 no-wrap"):
+            btn(cancel, "close", "ghost", lambda: dialog.submit(None))
+            ui.space()
+            for label, icon, kind, value in actions:
+                btn(label, icon, kind, lambda v=value: dialog.submit(v))
+    return dialog
 
 
 def btn(text: str, icon: str | None = None, kind: str = "secondary", on_click=None):
@@ -265,7 +380,8 @@ def alert(title: str, text: str, tone: str = "info", icon: str = "info"):
         ui.icon(icon, size="18px").classes("mt-1")
         with ui.column().classes("gap-0.5"):
             ui.label(title).classes("text-lg font-semibold")
-            ui.label(text).classes("text-[13px] opacity-85")
+            if text:
+                ui.label(text).classes("text-[13px] opacity-85")
 
 
 def profile_href(platform: str, username: str) -> str:
@@ -320,17 +436,17 @@ async def confirm_scrape_without_login(accounts: list[dict]) -> bool:
         return True
     limits = []
     if "instagram" in missing:
-        limits.append("Instagram: some comments may be hidden or unavailable")
+        limits.append("Instagram may hide some comments")
     if "threads" in missing:
-        limits.append("Threads: only a few recent posts load, without full reply threads")
-    limits.append("Rate limits and cooldown pauses trigger more often")
+        limits.append("Threads shows only a few recent posts")
+    limits.append("Limits are hit sooner")
     names = " or ".join(p.capitalize() for p in missing)
     with ui.dialog() as dialog, ui.card().classes("bg-[#28232e] gap-5 p-7 w-[600px] max-w-[600px]"):
         with ui.row().classes("items-center gap-2.5"):
             ui.element("div").classes("rounded-full").style("width:10px; height:10px; background:#ff7d8c")
             ui.label("NOT SIGNED IN").classes("text-[13px] font-bold text-[#ff7d8c]")
         ui.label("Scrape without signing in?").classes("text-[22px] font-semibold")
-        ui.label(f"You haven't connected {names} yet. Anonymous mode works, with a few limits:").classes(
+        ui.label(f"You are not signed in to {names}. You can still scrape, but:").classes(
             "text-base text-[#aaa7ae]")
         with ui.column().classes("w-full gap-2.5 px-4 py-3.5").style("background:#280003; border:1px solid #6b1420"):
             for line in limits:
@@ -372,7 +488,7 @@ async def pick_profile() -> dict | None:
         box.clear()
         with box:
             if not options:
-                ui.label("No saved profiles yet. Scrape one on the Home page first.").classes("text-[#aaa7ae]")
+                ui.label("No saved profiles yet.").classes("text-[#aaa7ae]")
                 return
             current = service.STATE.get("current")
             value = service.key_of(current["platform"], current["username"]) if current else None

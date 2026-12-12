@@ -334,5 +334,86 @@ class InstagramBlockTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
 
 
+def _ig_frames(username: str):
+    df_p = pd.DataFrame([{"username": username, "full_name": username, "bio": "", "followers": 1,
+                          "posts_count": 1, "profile_url": f"https://www.instagram.com/{username}"}])
+    df_ps = pd.DataFrame([{"username": username, "shortcode": f"SC_{username}", "post_caption": "post",
+                           "likes": 1, "comments_count": 0, "post_url": f"https://www.instagram.com/p/SC_{username}"}])
+    return df_p, df_ps, pd.DataFrame(columns=["shortcode", "author", "comment_text"])
+
+
+class BatchFolderExportTests(unittest.TestCase):
+    """Accounts exported by an earlier batch must still land in the folder chosen now."""
+
+    def test_find_existing_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("instagram_report_bbc_2026-12-11_19-59-08.docx",
+                         "instagram_report_bbc_ua_2026-12-11_19-59-08.docx",
+                         "instagram_data_cnn_2026-12-11_19-59-08.xlsx"):
+                open(os.path.join(tmp, name), "w").close()
+            self.assertTrue(main.find_existing_export(tmp, "instagram", "bbc", "2").endswith(
+                "instagram_report_bbc_2026-12-11_19-59-08.docx"))
+            self.assertIsNone(main.find_existing_export(tmp, "instagram", "bbc", "3"))
+            self.assertIsNone(main.find_existing_export(tmp, "instagram", "bb", "2"))  # no prefix matches
+            self.assertIsNotNone(main.find_existing_export(tmp, "instagram", "cnn", "1"))
+            self.assertIsNone(main.find_existing_export(tmp, "threads", "cnn", "1"))
+            self.assertIsNone(main.find_existing_export(os.path.join(tmp, "missing"), "instagram", "bbc", "2"))
+
+    def test_console_batch_exports_previous_accounts_missing_from_folder(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "out")
+            os.makedirs(folder)
+            open(os.path.join(folder, "instagram_report_old_one_2026-12-01_10-00-00.docx"), "w").close()
+            prog_file = os.path.join(tmp, "batch_progress.json")
+            with open(prog_file, "w", encoding="utf-8") as f:
+                json.dump({"done": ["old_one", "old_two"], "done_by_fmt": {"2": ["old_one", "old_two"]}}, f)
+            answers = iter(["old_one, old_two", "1", "", "2", folder, "y"])
+            fetched = []
+            buf = io.StringIO()
+            with mock.patch.object(main, "BATCH_PROGRESS_FILE", prog_file), \
+                 mock.patch("builtins.input", side_effect=lambda *a: next(answers)), \
+                 mock.patch.object(main, "configure_collection_settings"), \
+                 mock.patch.object(database, "is_postgres_available", return_value=True), \
+                 mock.patch.object(database, "fetch_profile_from_db",
+                                   side_effect=lambda u, **k: fetched.append(u) or _ig_frames(u)), \
+                 mock.patch.object(main, "collect_profile", side_effect=AssertionError("must not re-scrape")), \
+                 contextlib.redirect_stdout(buf):
+                main.run_batch_mode()
+            out = buf.getvalue()
+            self.assertEqual(fetched, ["old_two"])  # old_one's report is already in the folder
+            self.assertIsNotNone(main.find_existing_export(folder, "instagram", "old_two", "2"))
+            self.assertIn("Ще 1 акаунтів пропущено", out)
+
+    def test_app_batch_exports_skipped_accounts_missing_from_folder(self):
+        from gui import service
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "out")
+            os.makedirs(folder)
+            open(os.path.join(folder, "instagram_report_old_one_2026-12-01_10-00-00.docx"), "w").close()
+            prog_file = os.path.join(tmp, "batch_progress.json")
+            with open(prog_file, "w", encoding="utf-8") as f:
+                json.dump({"done": ["old_one", "old_two"], "done_by_fmt": {"2": ["old_one", "old_two"]}}, f)
+            accounts = [{"platform": "instagram", "username": u, "state": "skipped",
+                         "message": "processed in an earlier batch"} for u in ("old_one", "old_two")]
+            job = service.ScrapeJob(accounts, {**service.DEFAULT_OPTIONS, "batch": True, "export_fmt": "2",
+                                               "export_folder": folder, "max_posts": 1})
+            state = {**service.STATE, "accounts": {}, "runs": [], "recent": []}
+            with mock.patch.object(main, "BATCH_PROGRESS_FILE", prog_file), \
+                 mock.patch.object(service, "STATE", state), \
+                 mock.patch.object(service, "save_state"), \
+                 mock.patch.object(database, "get_db_stats", return_value={"connected": False}), \
+                 mock.patch.object(database, "fetch_profile_from_db", side_effect=lambda u, **k: _ig_frames(u)), \
+                 mock.patch.object(main, "collect_profile", side_effect=AssertionError("must not re-scrape")):
+                service._run_job(job)
+            one, two = job.accounts
+            self.assertEqual(one["state"], "skipped")
+            self.assertIn("already in the folder", one["message"])
+            self.assertEqual(two["state"], "db")
+            self.assertEqual([os.path.basename(f["path"])[:30] for f in job.exported],
+                             ["instagram_report_old_two_2026-"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ The desktop app has a single window, so the state here is module-level on purpos
 Everything that touches the network or the database is blocking: call it through
 `await run.io_bound(...)` from the UI, never directly in an event handler.
 """
+import base64
 import io
 import json
 import os
@@ -14,7 +15,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime
 
 import pandas as pd
@@ -23,10 +24,13 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+import corpus_search  # noqa: E402
 import database  # noqa: E402
 import db_launcher  # noqa: E402
+import giveaway as giveaway_core  # noqa: E402
 import main  # noqa: E402  (reconfigures stdout to UTF-8, so import before the log capture below)
 import nlp_engine  # noqa: E402
+import osint  # noqa: E402
 import threads_parser  # noqa: E402
 
 from gui import analytics  # noqa: E402
@@ -137,6 +141,7 @@ def _load_state() -> dict:
 
 
 STATE = _load_state()
+SIGNIN_SHOWN = False  # the app opens on the sign-in page once per launch
 
 
 def save_state():
@@ -166,6 +171,7 @@ def key_of(platform: str, username: str) -> str:
 
 # ---------------------------------------------------------------- data in memory (when PostgreSQL is offline)
 _memory: dict[str, tuple] = {}
+SAMPLE_KEYS: set[str] = set()  # sample profiles: kept in memory only, never written to the database
 
 
 _dataset_cache: dict[str, tuple[float, tuple]] = {}
@@ -178,8 +184,13 @@ def _remember(platform: str, username: str, frames: tuple):
     forget_dataset(platform, username)
 
 
+DATA_VERSION = 0  # grows whenever saved data changes (scrape, import, delete): search indexes are rebuilt
+
+
 def forget_dataset(platform: str, username: str):
+    global DATA_VERSION
     _dataset_cache.pop(key_of(platform, username), None)
+    DATA_VERSION += 1
 
 
 def load_dataset(platform: str, username: str, max_age: float = 20.0) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -253,6 +264,8 @@ def save_memory_to_db() -> int:
     """Writes what was collected while the database was offline. Returns how many profiles failed."""
     failed = 0
     for key, (prof, posts, comm) in list(_memory.items()):
+        if key in SAMPLE_KEYS:
+            continue
         ok, msg = database.save_to_postgres(prof, posts, comm, platform=key.split(":", 1)[0])
         if not ok:
             failed += 1
@@ -336,6 +349,10 @@ class ScrapeJob:
         self.account_started = self.started
         self.finished = None
         self.note = ""
+        self.question: dict | None = None  # "download all N posts?" waiting for an answer in the window
+        self.answer = None
+        self.alert: dict | None = None     # Instagram stopped the run: checkpoint, login or rate_limit
+        self._answered = threading.Event()
         self._pause = threading.Event()
         self._stop = threading.Event()
 
@@ -381,6 +398,36 @@ class ScrapeJob:
         spent = time.time() - self.account_started
         return max(0.0, spent / self.current * (self.total - self.current))
 
+    def ask_large(self, requested: int | None, available: int) -> int | None:
+        """main.confirm_large_download in the app: asks in a dialog and waits. Returns max_posts (None = all)."""
+        limit = large_threshold()
+        target = min(requested, available) if requested else available
+        if self.options.get("batch") or not limit or target <= limit:
+            return requested  # batch runs alone, without questions, like the console
+        acc = self.accounts[self.index]
+        self.answer = None
+        self._answered.clear()
+        note = self.note
+        self.status, self.note = "waiting", f"Waiting for your answer: download all {target:,} posts?"
+        self.question = {"id": f"{time.time()}", "kind": "large", "username": acc["username"],
+                         "platform": acc["platform"], "posts": target, "default": limit}
+        while not self._answered.wait(0.3):
+            if self._stop.is_set():
+                break
+        answer, self.question = self.answer, None
+        self.status, self.note = "running", note
+        if answer is None or answer == "all":
+            return requested
+        return max(1, int(answer))
+
+    def answer_question(self, value):
+        """'all', a number of posts, or 'stop'."""
+        if value == "stop":
+            self.stop()
+        else:
+            self.answer = value
+        self._answered.set()
+
     def _sleep(self, seconds: float):
         end = time.time() + seconds
         while time.time() < end and not self._stop.is_set():
@@ -411,6 +458,7 @@ def _run_job(job: ScrapeJob):
     opts = job.options
     mode = opts.get("mode", "all")
     main.AUTO_CONFIRM_LARGE = True  # never ask questions in the console
+    main.LARGE_DOWNLOAD_ASK = job.ask_large  # big profiles are asked about in the window instead
     main.MAX_COMMENTS_PER_POST = 0 if mode != "all" else max(1, int(opts.get("comments_per_post") or 50))
     main.DOWNLOAD_MEDIA = bool(opts.get("save_photos")) and mode != "profile"
     main.DOWNLOAD_VIDEOS = main.DOWNLOAD_MEDIA and bool(opts.get("save_videos"))
@@ -434,12 +482,18 @@ def _run_job(job: ScrapeJob):
     consecutive_blocks = 0
     try:
         for i, acc in enumerate(job.accounts):
-            if acc["state"] == "skipped":  # processed in an earlier batch and the user chose to skip it
-                continue
+            from_db_only = False
+            if acc["state"] == "skipped":  # processed in an earlier batch and the user chose not to re-collect it
+                existing = main.find_existing_export(folder, acc["platform"], acc["username"], fmt)
+                if fmt not in ("1", "2", "3") or existing:
+                    if existing:
+                        acc["message"] = f"already in the folder: {os.path.basename(existing)}"
+                    continue
+                from_db_only = True  # its file is missing from this folder: export the saved copy, no new scraping
             if job.should_stop():
                 acc.update(state="skipped", message="stopped")
                 continue
-            if acc["platform"] == "instagram" and instagram_stop:
+            if acc["platform"] == "instagram" and instagram_stop and not from_db_only:
                 acc.update(state="skipped", message="Instagram is blocking requests, try again later")
                 continue
             job.index, job.current, job.total, job.extra = i, 0, None, ""
@@ -450,7 +504,7 @@ def _run_job(job: ScrapeJob):
             bkey = analytics.batch_key(acc["platform"], acc["username"])
             try:
                 frames = None
-                if batch and fmt in ("1", "2", "3") and bkey in done:
+                if batch and fmt in ("1", "2", "3") and (bkey in done or from_db_only):
                     # collected by an earlier batch: export the new format straight from PostgreSQL, like the console
                     db_frames = database.fetch_profile_from_db(acc["username"], platform=acc["platform"])
                     if not db_frames[1].empty:
@@ -461,6 +515,8 @@ def _run_job(job: ScrapeJob):
                                 db_comm = db_comm[db_comm["shortcode"].isin(set(db_posts["shortcode"]))]
                         frames, scraped = (db_prof, db_posts, db_comm), False
                         print(f"[БД] @{acc['username']}: експорт із PostgreSQL без повторного збору.")
+                    elif from_db_only:
+                        print(f"[БД] @{acc['username']}: у базі немає даних — збираємо з Instagram заново.")
                 if frames is None and opts.get("skip_in_db"):
                     frames = database.fetch_profile_from_db(acc["username"], platform=acc["platform"])
                     if frames[1].empty:
@@ -482,7 +538,7 @@ def _run_job(job: ScrapeJob):
                 elif acc["posts"] == 0 and (prof is None or prof.empty):
                     acc.update(state="error", message="profile not found or not reachable")
                 elif acc["posts"] == 0:
-                    acc.update(state="empty", message="no posts collected (private or empty profile?)")
+                    acc.update(state="empty", message="no posts found, the profile may be private")
                 else:
                     acc.update(state="done" if scraped else "db", message="" if scraped else "taken from database")
                 if acc["posts"]:
@@ -517,6 +573,9 @@ def _run_job(job: ScrapeJob):
                            "error": ("negative", "ERROR")}.get(acc["state"], ("info", acc["state"].upper()))
             add_recent("scrape", f"@{acc['username']} · scraping", tone, badge)
 
+            if block and not job.alert:
+                job.alert = {"id": f"{time.time()}", "kind": block[0], "reply": block[1], "batch": batch,
+                             "username": instagram_session()["username"]}
             if acc["platform"] == "instagram" and scraped:
                 if not block:
                     consecutive_blocks = 0
@@ -535,6 +594,7 @@ def _run_job(job: ScrapeJob):
                     job.status, job.note = "running", ""
     finally:
         main.AUTO_CONFIRM_LARGE = False
+        main.LARGE_DOWNLOAD_ASK = None
         job.finished = time.time()
         job.status = "stopped" if job.should_stop() else "done"
         after = database.get_db_stats()
@@ -542,6 +602,7 @@ def _run_job(job: ScrapeJob):
             "at": datetime.now().isoformat(timespec="seconds"),
             "elapsed": round(job.finished - job.started, 1),
             "accounts": len(job.accounts),
+            "profiles": [a["username"] for a in job.accounts if a["state"] != "skipped"][:20],
             "posts": sum(a["posts"] for a in job.accounts),
             "comments": sum(a["comments"] for a in job.accounts),
             "posts_delta": max(0, after["posts"] - before["posts"]) if after["connected"] else None,
@@ -580,23 +641,23 @@ def profile_status(platform: str, username: str, stored_posts: int, posts_count:
 
 
 def list_profiles(search: str = "") -> list[dict]:
-    if database.is_postgres_available():
-        items = database.list_profiles("all", search)
-    else:
-        items = []
-        q = (search or "").strip().lower()
-        for key, (prof, posts, comm) in _memory.items():
-            platform, username = key.split(":", 1)
-            row = prof.iloc[0].to_dict() if prof is not None and not prof.empty else {}
-            name = str(row.get("full_name") or "")
-            if q and q not in username and q not in name.lower():
-                continue
-            last = pd.to_datetime(posts["post_date"], errors="coerce").max() if "post_date" in posts else None
-            items.append({"username": str(row.get("username") or username), "platform": platform, "full_name": name,
-                          "followers": int(row.get("followers") or 0), "posts_count": int(row.get("posts_count") or 0),
-                          "stored_posts": len(posts), "stored_comments": len(comm),
-                          "latest_post_date": None if last is None or pd.isna(last) else last.isoformat(),
-                          "profile_url": str(row.get("profile_url") or "")})
+    online = database.is_postgres_available()
+    items = database.list_profiles("all", search) if online else []
+    q = (search or "").strip().lower()
+    for key, (prof, posts, comm) in list(_memory.items()):
+        if online and key not in SAMPLE_KEYS:
+            continue  # while the database is online, scraped profiles come from it
+        platform, username = key.split(":", 1)
+        row = prof.iloc[0].to_dict() if prof is not None and not prof.empty else {}
+        name = str(row.get("full_name") or "")
+        if q and q not in username and q not in name.lower():
+            continue
+        last = pd.to_datetime(posts["post_date"], errors="coerce").max() if "post_date" in posts else None
+        items.append({"username": str(row.get("username") or username), "platform": platform, "full_name": name,
+                      "followers": int(row.get("followers") or 0), "posts_count": int(row.get("posts_count") or 0),
+                      "stored_posts": len(posts), "stored_comments": len(comm),
+                      "latest_post_date": None if last is None or pd.isna(last) else last.isoformat(),
+                      "profile_url": str(row.get("profile_url") or "")})
     rows = []
     for p in items:
         tone, label = profile_status(p["platform"], p["username"], p["stored_posts"], p["posts_count"])
@@ -673,6 +734,9 @@ def delete_profile(platform: str, username: str) -> tuple[bool, str]:
     if STATE.get("current") == {"platform": platform, "username": username}:
         STATE["current"] = None
     save_state()
+    if key_of(platform, username) in SAMPLE_KEYS:
+        SAMPLE_KEYS.discard(key_of(platform, username))
+        return True, f"Sample profile @{username} removed."
     if not database.is_postgres_available():
         return True, f"@{username} removed from this session (PostgreSQL is offline)."
     return database.delete_profile(username, platform=platform)
@@ -690,18 +754,25 @@ def _export(prof, posts, comm, fmt: str, folder: str) -> list[str]:
     return main.export_data(prof, posts, comm, fmt=fmt, folder=folder)
 
 
-def export_report(platform: str, username: str, fmt: str = "2", folder: str | None = None) -> list[str]:
-    """fmt: '1' Excel + CSV, '2' Word, '3' PDF. Files go to `folder` (default: the exports/ folder)."""
+def export_report(platform: str, username: str, fmt: str = "2", folder: str | None = None,
+                  max_posts: int | None = None) -> list[str]:
+    """fmt: '1' Excel + CSV, '2' Word, '3' PDF. Files go to `folder` (default: the exports/ folder).
+    max_posts: export only the newest N posts (None or 0 = all saved posts)."""
     prof, posts, comm = load_dataset(platform, username)
     if (prof is None or prof.empty) and (posts is None or posts.empty):
         raise ValueError(f"No data for @{username} yet. Scrape the profile first.")
-    files = _export(prof, posts, comm, fmt, folder or EXPORT_DIR)
+    if max_posts and posts is not None and len(posts) > max_posts:
+        posts = posts.head(max_posts)
+        if comm is not None and not comm.empty and "shortcode" in comm.columns:
+            comm = comm[comm["shortcode"].isin(set(posts["shortcode"]))]
+    files = _export(prof, posts, comm, fmt, folder or reports_dir())
     for path in files:
         add_recent("file", os.path.basename(path), "neutral", "FILE", path)
     return files
 
 
 # ---------------------------------------------------------------- step 3: giveaway
+MAX_FOLLOW_CHECKS = 10  # "Follows account": after this many drawn people who don't follow, give up
 def _comments_for_post(platform: str | None, shortcode: str) -> tuple[str | None, list[dict]]:
     platforms = [platform] if platform else list(PLATFORMS)
     if database.is_postgres_available():
@@ -723,17 +794,28 @@ def _comments_for_post(platform: str | None, shortcode: str) -> tuple[str | None
     return platform, []
 
 
-def giveaway(url: str, required_word: str, min_tags: int, one_per_user: bool, filter_bots: bool,
-             exclude: list[str] | None = None, fetch_limit: int = 1000) -> dict:
+def giveaway(url: str, required_word: str, min_tags: int, one_per_user: bool, filter_bots,
+             exclude: list[str] | None = None, fetch_limit: int = 1000, must_follow: str | None = None) -> dict:
+    """
+    filter_bots: True/False or a list of bot checks (keys of giveaway.BOT_CHECKS).
+    must_follow: the winner has to follow this account ('' = the post's owner, None = no check).
+    """
     platform, shortcode = analytics.parse_post_url(url)
     if not shortcode:
-        raise ValueError("Paste a link to a post (instagram.com/p/… or threads.com/@user/post/…).")
+        raise ValueError("Paste a link to a post.")
+    if must_follow is not None:
+        if platform == "threads":
+            raise ValueError("The follow check works for Instagram posts only.")
+        if not main.CURRENT_SESSION.get("logged_in"):
+            raise ValueError("Sign in to Instagram to check who follows the account.")
+        must_follow = must_follow.strip().lstrip("@").lower() or post_owner(shortcode)
+        if not must_follow:
+            raise ValueError("Type the account the winner has to follow.")
     platform, comments = _comments_for_post(platform, shortcode)
     source = "database"
     if not comments and platform in (None, "instagram"):
         if not main.CURRENT_SESSION.get("logged_in"):
-            raise ValueError("The post's comments are not in the database, and Instagram needs a session "
-                             "to fetch them (log in with sessionid in the console app first).")
+            raise ValueError("This post's comments aren't saved yet. Sign in to Instagram to load them.")
         loader = main.get_instaloader_instance()
         comments = main.fetch_comments_by_shortcode(shortcode, loader, max_comments=fetch_limit)
         platform, source = "instagram", "instagram"
@@ -741,13 +823,23 @@ def giveaway(url: str, required_word: str, min_tags: int, one_per_user: bool, fi
             database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(comments))
     if not comments:
         raise ValueError(f"No comments found for post {shortcode}.")
-    pool = analytics.giveaway_pool(comments, required_word, int(min_tags or 0), one_per_user, filter_bots)
+    bots = Counter()
+    pool, rejected = giveaway_core.screen_comments(comments, required_word, int(min_tags or 0), one_per_user,
+                                                   filter_bots, bot_details=bots)
     seed = datetime.now().strftime("%Y-%m-%d-%H%M%S")
-    winner = analytics.draw_winner(pool, seed, set(exclude or []))
+    excluded = set(exclude or [])
+    winner = analytics.draw_winner(pool, seed, excluded)
+    not_following = []
+    while winner and must_follow and not follows_account(winner["author"], must_follow):
+        not_following.append(winner["author"])  # drawn, but does not follow: draw the next one
+        excluded.add(winner["author"])
+        winner = None if len(not_following) >= MAX_FOLLOW_CHECKS else analytics.draw_winner(pool, seed, excluded)
     if winner:
         add_recent("giveaway", f"Giveaway {shortcode}", "positive", "DONE")
     return {"winner": winner, "entries": len(pool), "comments": len(comments), "seed": seed,
-            "shortcode": shortcode, "platform": platform, "source": source}
+            "shortcode": shortcode, "platform": platform, "source": source,
+            "rejected": dict(rejected), "bots": dict(bots), "must_follow": must_follow or "",
+            "not_following": not_following}
 
 
 # ---------------------------------------------------------------- misc
@@ -954,7 +1046,7 @@ class BrowserLogin:
             self.result["threads"] = "ok" if threads_ok else "error"
             _record_auth("threads", logged_in=threads_ok, via="browser")
             notes.append("Threads: signed in." if threads_ok else
-                         "Threads: not signed in. If Threads showed \"Continue as …\", click it next time.")
+                         "Threads: not signed in.")
             self.message = " ".join(notes)
             self.status = "done"
         except Exception as e:
@@ -985,6 +1077,11 @@ def profile_choices(max_age: float = 60.0) -> list[dict]:
     if time.time() - _profiles_cache[0] > max_age or not _profiles_cache[1]:
         _profiles_cache = (time.time(), list_profiles(""))
     return _profiles_cache[1]
+
+
+def export_in_folder(acc: dict, fmt: str, folder: str) -> bool:
+    """True if this account's report in this format is already saved in the folder."""
+    return bool(main.find_existing_export(folder, acc["platform"], acc["username"], fmt))
 
 
 def batch_previously_done(accounts: list[dict], fmt: str) -> set[str]:
@@ -1035,7 +1132,7 @@ def profile_full(platform: str, username: str) -> dict | None:
         "latest": post_rows[0]["date"] if post_rows else None,
         "has_photos": os.path.isdir(media_dir) and any(os.scandir(media_dir)),
         "last_collected": last.get("at"), "status": label, "status_tone": tone,
-        "in_db": database.is_postgres_available(),
+        "in_db": database.is_postgres_available() and key_of(platform, username) not in SAMPLE_KEYS,
     }
 
 
@@ -1051,7 +1148,7 @@ def import_comments(platform: str, username: str, filename: str, data: bytes, po
             except Exception:
                 continue
         if raw is None:
-            raise ValueError("Could not read the CSV file (unknown encoding).")
+            raise ValueError("Could not read the CSV file.")
     elif ext in (".xlsx", ".xls"):
         raw = pd.read_excel(io.BytesIO(data))
     elif ext == ".json":
@@ -1079,26 +1176,55 @@ def import_comments(platform: str, username: str, filename: str, data: bytes, po
 _text_cache: dict[tuple, dict] = {}
 
 
-def text_analysis(platform: str, username: str, source: str = "c") -> dict:
+def analysis_scope() -> dict:
+    """Accounts the analysis page counts: {'all': bool, 'keys': ['platform:username', ...]}."""
+    scope = STATE.get("analysis_scope") or {}
+    keys = [k for k in scope.get("keys") or [] if ":" in k]
+    if not keys and STATE.get("current"):
+        keys = [key_of(STATE["current"]["platform"], STATE["current"]["username"])]
+    return {"all": bool(scope.get("all")), "keys": keys}
+
+
+def set_analysis_scope(all_profiles: bool, keys: list[str]):
+    STATE["analysis_scope"] = {"all": bool(all_profiles), "keys": list(keys)}
+    save_state()
+
+
+def _scope_texts(all_profiles: bool, keys: list[str]) -> tuple[list[str], list[str]]:
+    """(comments, post captions) of one, several or all accounts."""
+    if not all_profiles and len(keys) == 1:  # one account also works without the database
+        _, posts, comm = load_dataset(*keys[0].split(":", 1))
+        return main._analysis_texts(posts, comm, "c"), main._analysis_texts(posts, comm, "p")
+    if not database.is_postgres_available():
+        raise RuntimeError("The database is offline, so only one account can be analysed at a time.")
+    profiles = None if all_profiles else [tuple(k.split(":", 1)) for k in keys]
+    comments = database.fetch_comments_for_search(profiles)["comment_text"].fillna("").astype(str)
+    return [t for t in comments if t.strip()], database.fetch_captions(profiles)
+
+
+def text_analysis(all_profiles: bool, keys: list[str], source: str = "c", progress: dict | None = None) -> dict:
     """source: 'c' comments, 'p' post captions, 'a' everything. Cached until the data changes."""
-    _, posts, comm = load_dataset(platform, username)
-    sizes = (0 if posts is None else len(posts), 0 if comm is None else len(comm))
-    cache_key = (platform, username.lower(), source, sizes)
+    scope = ("*",) if all_profiles else tuple(sorted(k.lower() for k in keys))
+    cache_key = (scope, source, DATA_VERSION)
     if cache_key not in _text_cache:
-        result = analytics.analyze_texts(main._analysis_texts(posts, comm, source))
-        result["sources"] = {s: len(main._analysis_texts(posts, comm, s)) for s in ("c", "p", "a")}
+        if progress is not None:
+            progress.update(stage="loading", done=0, total=0)
+        comments, captions = _scope_texts(all_profiles, keys)
+        texts = {"c": comments, "p": captions, "a": comments + captions}
+        result = analytics.analyze_texts(texts[source], progress=progress)
+        result["sources"] = {s: len(t) for s, t in texts.items()}
         _text_cache[cache_key] = result
     return _text_cache[cache_key]
 
 
-def save_wordcloud(platform: str, username: str, source: str, path: str) -> str:
-    cloud = dict(text_analysis(platform, username, source)["cloud"])
+def save_wordcloud(result: dict, path: str) -> str:
+    cloud = dict(result["cloud"])
     if not cloud:
         raise ValueError("No words to draw.")
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     out = nlp_engine.generate_wordcloud(cloud, path)
     if not out:
-        raise ValueError("Could not draw the word cloud (is the wordcloud package installed?).")
+        raise ValueError("Could not draw the word cloud.")
     add_recent("file", os.path.basename(out), "neutral", "FILE", out)
     return os.path.abspath(out)
 
@@ -1115,7 +1241,7 @@ def bm25_search(platform: str, username: str, query: str, top_k: int = 15) -> di
     if cache_key not in _bm25_cache:
         _bm25_cache.clear()  # one index at a time: they can be large
         _bm25_cache[cache_key] = nlp_engine.BM25Search(comm)
-    res = _bm25_cache[cache_key].search(query, top_k=top_k)
+    res, similar = _bm25_cache[cache_key].search_with_suggestions(query, top_k=top_k)
     urls = {}
     if posts is not None and not posts.empty and "post_url" in posts:
         urls = dict(zip(posts["shortcode"].astype(str), posts["post_url"].fillna("").astype(str)))
@@ -1124,9 +1250,285 @@ def bm25_search(platform: str, username: str, query: str, top_k: int = 15) -> di
         sc = str(r.get("shortcode") or "")
         rows.append({"score": float(r.get("bm25_score") or 0), "author": str(r.get("author") or ""),
                      "comment": main.clean_xml_text(r.get("comment_text")), "shortcode": sc, "url": urls.get(sc, "")})
-    return {"rows": rows, "corpus": len(comm)}
+    return {"rows": rows, "corpus": len(comm), "similar": similar}
 
 
 def corpus_size(platform: str, username: str) -> int:
     _, _, comm = load_dataset(platform, username)
     return 0 if comm is None else len(comm)
+
+
+# ---------------------------------------------------------------- BM25 over several / all profiles
+SEARCH: dict = {"key": None, "engine": None}
+_search_lock = threading.Lock()
+
+
+def search_scope() -> dict:
+    """Profiles the search page searches: {'all': bool, 'keys': ['platform:username', ...]}."""
+    scope = STATE.get("search_scope") or {}
+    keys = [k for k in scope.get("keys") or [] if ":" in k]
+    if not keys and STATE.get("current"):
+        keys = [key_of(STATE["current"]["platform"], STATE["current"]["username"])]
+    return {"all": bool(scope.get("all")), "keys": keys}
+
+
+def set_search_scope(all_profiles: bool, keys: list[str]):
+    STATE["search_scope"] = {"all": bool(all_profiles), "keys": list(keys)}
+    save_state()
+
+
+def search_comments(all_profiles: bool, keys: list[str], query: str, top_k: int = 15,
+                    progress: dict | None = None) -> dict:
+    """
+    BM25 search over the comments of the chosen profiles (or of every saved profile).
+    The prepared index stays in memory until the scope or the saved data changes.
+    Returns {'rows': [...], 'corpus': comments searched, 'profiles': number of profiles}.
+    """
+    if not database.is_postgres_available() or (not all_profiles and len(keys) == 1 and keys[0] in SAMPLE_KEYS):
+        if all_profiles or len(keys) != 1:
+            raise RuntimeError("The database is offline, so only the open profile can be searched.")
+        platform, username = keys[0].split(":", 1)
+        res = bm25_search(platform, username, query, top_k)
+        for r in res["rows"]:
+            r.update(platform=platform, profile=username)
+        return {**res, "profiles": 1}
+    profiles = None if all_profiles else [tuple(k.split(":", 1)) for k in keys]
+    cache_key = (("*",) if all_profiles else tuple(sorted(k.lower() for k in keys)), DATA_VERSION)
+    with _search_lock:
+        if SEARCH["key"] != cache_key:
+            SEARCH["engine"] = None  # free the previous index before building the next one
+            SEARCH["engine"] = corpus_search.CorpusSearch(profiles, progress)
+            SEARCH["key"] = cache_key
+        engine = SEARCH["engine"]
+    rows = []
+    found, similar = engine.search_with_suggestions(query, top_k=top_k)
+    for r in found.to_dict("records"):
+        sc, plat, prof = str(r.get("shortcode") or ""), str(r.get("platform")), str(r.get("profile") or "")
+        rows.append({"score": float(r.get("bm25_score") or 0), "platform": plat, "profile": prof,
+                     "author": str(r.get("author") or ""), "comment": main.clean_xml_text(r.get("comment_text")),
+                     "shortcode": sc, "url": database._post_url(plat, sc, prof) if sc else ""})
+    return {"rows": rows, "corpus": engine.size, "profiles": len(engine.profiles), "similar": similar}
+
+
+# ---------------------------------------------------------------- settings (Figma: "Settings")
+def large_threshold() -> int:
+    """Ask before downloading more posts than this from one profile (0 = never ask)."""
+    try:
+        return max(0, int(STATE.get("large_threshold", main.LARGE_DOWNLOAD_THRESHOLD)))
+    except (TypeError, ValueError):
+        return main.LARGE_DOWNLOAD_THRESHOLD
+
+
+def reports_dir() -> str:
+    return STATE.get("export_folder") or EXPORT_DIR
+
+
+def collection_settings() -> dict:
+    o = STATE["options"]
+    return {"max_posts": int(o.get("max_posts") or 0), "comments_per_post": int(o.get("comments_per_post") or 50),
+            "large_threshold": large_threshold(), "export_folder": reports_dir(),
+            "save_photos": bool(o.get("save_photos")), "save_videos": bool(o.get("save_videos")),
+            "skip_in_db": bool(o.get("skip_in_db")), "warn_anon": not STATE.get("skip_anon_warning")}
+
+
+def save_settings(values: dict):
+    """Defaults for every new scrape (Home) and batch."""
+    shared = {"max_posts": max(0, int(values.get("max_posts") or 0)),
+              "comments_per_post": max(1, int(values.get("comments_per_post") or 50)),
+              "save_photos": bool(values.get("save_photos")), "save_videos": bool(values.get("save_videos"))}
+    folder = (values.get("export_folder") or "").strip()
+    STATE["options"] = {**STATE["options"], **shared, "skip_in_db": bool(values.get("skip_in_db"))}
+    STATE["batch_options"] = {**(STATE.get("batch_options") or {}), **shared, "export_folder": folder or EXPORT_DIR}
+    STATE["large_threshold"] = max(0, int(values.get("large_threshold") or 0))
+    STATE["export_folder"] = folder
+    STATE["skip_anon_warning"] = not values.get("warn_anon", True)
+    save_state()
+
+
+def reset_settings() -> dict:
+    STATE["options"] = {**DEFAULT_OPTIONS, "mode": STATE["options"].get("mode", "all")}
+    for key in ("large_threshold", "export_folder", "skip_anon_warning"):
+        STATE.pop(key, None)
+    if STATE.get("batch_options"):
+        STATE["batch_options"]["export_folder"] = EXPORT_DIR
+    save_state()
+    return collection_settings()
+
+
+# ---------------------------------------------------------------- Instagram session check, retry after a block
+def check_instagram_session() -> dict | None:
+    """
+    Before a batch, like the console: one request to see if Instagram accepts the saved session now.
+    None = it does, or there is no session. Otherwise {'block': kind or None, 'reply': Instagram's answer}.
+    """
+    L = main.get_instaloader_instance()
+    if not (main.CURRENT_SESSION.get("logged_in") or L.context.is_logged_in):
+        return None
+    username, block, detail = main.probe_instagram_session(L)
+    return None if username else {"block": block, "reply": detail}
+
+
+def blocked_accounts(job: ScrapeJob | None = None) -> list[dict]:
+    """Instagram accounts of the run that a block stopped, to try again."""
+    job = job or JOB
+    if not job:
+        return []
+    return [{"platform": a["platform"], "username": a["username"]} for a in job.accounts
+            if a["platform"] == "instagram"
+            and (a["state"] == "limited" or a["message"].startswith("Instagram is blocking"))]
+
+
+def add_to_queue(platform: str, username: str) -> bool:
+    """Adds an account to the Home page's list (step 1). False if it is there already."""
+    queue = STATE.setdefault("queue", [])
+    if any(key_of(a["platform"], a["username"]) == key_of(platform, username) for a in queue):
+        return False
+    queue.append({"platform": platform, "username": username})
+    save_state()
+    return True
+
+
+# ---------------------------------------------------------------- giveaway: does the winner follow the account?
+_account_ids: dict[str, int] = {}
+
+
+def post_owner(shortcode: str) -> str:
+    """Username of the saved Instagram post's author ('' if the post is not saved)."""
+    for key, (_, posts, _) in _memory.items():
+        if key.startswith("instagram:") and posts is not None and not posts.empty \
+                and shortcode in set(posts["shortcode"].astype(str)):
+            return key.split(":", 1)[1]
+    if not database.is_postgres_available():
+        return ""
+    database.init_db()
+    from sqlalchemy import text
+    with database.get_engine().connect() as conn:
+        name = conn.execute(text(f"SELECT username FROM {database._tables('instagram')['posts']} "
+                                 "WHERE shortcode = :sc"), {"sc": shortcode}).scalar()
+    return str(name or "").lower()
+
+
+def follows_account(user: str, account: str) -> bool:
+    """
+    Is @user among @account's followers? Searches the follower list through Instagram's mobile API:
+    one request, plus one the first time to look up the account. Raises ValueError if it can't tell.
+    """
+    L = main.get_instaloader_instance()
+    user, account = user.strip().lstrip("@").lower(), account.strip().lstrip("@").lower()
+    try:
+        if account not in _account_ids:
+            info = L.context.get_iphone_json(f"api/v1/users/{account}/usernameinfo/", {})
+            pk = (info.get("user") or {}).get("pk")
+            if not pk:
+                raise ValueError(f"Instagram account @{account} not found.")
+            _account_ids[account] = pk
+        res = L.context.get_iphone_json(f"api/v1/friendships/{_account_ids[account]}/followers/",
+                                        {"query": user, "search_surface": "follow_list_page", "count": "20"})
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"Could not check who follows @{account}: {main.short_error(e)}") from e
+    if res.get("status") != "ok":
+        raise ValueError(f"Could not check who follows @{account}.")
+    return any(str(u.get("username", "")).lower() == user for u in res.get("users") or [])
+
+
+# ---------------------------------------------------------------- sample data (Figma dialog "Sample data")
+def load_sample_data() -> dict:
+    """The console's made-up coffee shop profile, in memory only: try tables, analysis and export without scraping."""
+    global _profiles_cache
+    prof, posts, comm = main.load_demo_data()
+    username = str(prof.iloc[0]["username"])
+    SAMPLE_KEYS.add(key_of("instagram", username))
+    _memory[key_of("instagram", username)] = (prof, posts, comm)
+    forget_dataset("instagram", username)
+    _profiles_cache = (0.0, [])
+    set_current("instagram", username)
+    add_recent("file", f"Sample data · @{username}", "info", "DEMO")
+    return {"platform": "instagram", "username": username, "posts": len(posts), "comments": len(comm)}
+
+
+# ---------------------------------------------------------------- database page (Figma: "Database")
+TABLE_NOTES = {"profiles": "Username, name, bio, followers", "posts": "Caption, likes, comment count, link",
+               "comments": "Author and text of each comment"}
+
+
+def db_port() -> int | None:
+    try:
+        from sqlalchemy.engine import make_url
+        return make_url(database.DEFAULT_DB_URL).port
+    except Exception:
+        return None
+
+
+def database_overview() -> dict:
+    ov = overview()
+    tables = []
+    for plat in PLATFORMS:
+        names, counts = database._tables(plat), ov.get(plat) or {}
+        for kind in ("profiles", "posts", "comments"):
+            tables.append({"name": names[kind], "rows": int(counts.get(kind, 0)), "contains": TABLE_NOTES[kind]})
+    where = ("local copy in postgres_local" if db_launcher.db_portable.installed()
+             else f"container {db_launcher.CONTAINER}")
+    return {**ov, "tables": tables, "size": database.get_db_size() if ov["db"] else None, "where": where,
+            "port": db_port(), "runs": STATE["runs"][:8]}
+
+
+def human_size(n: int | None) -> str:
+    if n is None:
+        return "—"
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.1f} GB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.0f} MB"
+    return f"{max(1, round(n / 1024))} KB"
+
+
+# ---------------------------------------------------------------- mention graph (Figma: "Mention Graph")
+_mention_cache: dict[tuple, dict] = {}
+
+
+def mention_graph(platform: str, username: str) -> dict:
+    """Who @mentions whom in the profile's comments (osint.build_mention_graph) as plain lists for the page."""
+    cache_key = (key_of(platform, username), DATA_VERSION)
+    if cache_key in _mention_cache:
+        return _mention_cache[cache_key]
+    _, _, comm = load_dataset(platform, username)
+    G = osint.build_mention_graph(comm, owner=username)
+    edges = sorted(((a, b, int(d["weight"])) for a, b, d in G.edges(data=True)), key=lambda e: (-e[2], e[0], e[1]))
+    pairs = defaultdict(Counter)  # how often two accounts are linked, both directions together
+    for a, b, w in edges:
+        pairs[a][b] += w
+        pairs[b][a] += w
+    nodes = {n: {"mentioned": int(G.in_degree(n, weight="weight")), "mentions": int(G.out_degree(n, weight="weight")),
+                 "partner": pairs[n].most_common(1)[0][0] if pairs[n] else ""} for n in G}
+    result = {"owner": username.lower(), "comments": 0 if comm is None else len(comm), "nodes": nodes,
+              "edges": edges, "counts": {k: sum(1 for e in edges if e[2] >= k) for k in (1, 2, 5)}}
+    _mention_cache.clear()  # one profile at a time: big profiles have many links
+    _mention_cache[cache_key] = result
+    return result
+
+
+def mention_view(graph: dict, min_weight: int = 1, max_nodes: int = 120) -> dict:
+    """Links seen at least min_weight times between the max_nodes most linked accounts, so the graph stays readable."""
+    edges = [e for e in graph["edges"] if e[2] >= min_weight]
+    linked: Counter = Counter()
+    for a, b, w in edges:
+        linked[a] += w
+        linked[b] += w
+    keep = {n for n, _ in sorted(linked.items(), key=lambda x: (-x[1], x[0]))[:max_nodes]}
+    edges = [e for e in edges if e[0] in keep and e[1] in keep]
+    nodes = sorted({n for e in edges for n in e[:2]}, key=lambda n: (-linked[n], n))
+    return {"nodes": nodes, "edges": edges, "accounts": len(linked)}
+
+
+def save_png(data_url: str, path: str) -> str:
+    """Saves a chart picture from the page (a data: URL) as a PNG file."""
+    head, _, data = data_url.partition(",")
+    if not head.startswith("data:image/png"):
+        raise ValueError("The chart did not return a picture.")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(base64.b64decode(data))
+    add_recent("file", os.path.basename(path), "neutral", "FILE", path)
+    return os.path.abspath(path)

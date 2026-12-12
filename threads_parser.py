@@ -226,8 +226,7 @@ def _launch_context(pw, headless: bool = True, light: bool = False):
         try:
             ctx = pw.chromium.launch_persistent_context(**kwargs)
             if last_err is not None:
-                print(f"[Увага] Основний браузер недоступний (можливо, вже запущена інша копія програми з тим самим входом): "
-                      f"використано '{channel or 'chromium'}' — вхід у Threads там може бути відсутній.")
+                print(f"Основний браузер зайнятий, відкрито '{channel or 'chromium'}'. Вхід у Threads там може не працювати.")
             if light:
                 ctx.route("**/*", _block_heavy)
             return ctx
@@ -305,10 +304,9 @@ def login_threads_via_browser(timeout_s: int = 300) -> bool:
     try:
         sync_playwright = _import_playwright()
         print("\n--- ВХІД У THREADS ---")
-        print("Зараз відкриється вікно браузера. Увійдіть через Instagram або логін/пароль.")
-        print("ВАЖЛИВО: якщо Threads показує кнопку з вашим акаунтом (\"Continue as ...\" / \"Продовжити як ...\"),")
-        print("натисніть її — без цього вхід у Threads не завершується. Дочекайтеся стрічки.")
-        print(f"Програма сама помітить вхід (чекаю до {timeout_s // 60} хв). Можна натиснути Enter, щоб завершити раніше.")
+        print("Зараз відкриється браузер. Увійдіть через Instagram.")
+        print("Якщо Threads покаже кнопку «Продовжити як ...», натисніть її.")
+        print("Вікно закриється само. Enter = завершити раніше.")
         logged = False
         with sync_playwright() as pw:
             ctx = _launch_context(pw, headless=False)
@@ -328,19 +326,19 @@ def login_threads_via_browser(timeout_s: int = 300) -> bool:
                         break  # вікно закрито вручну
                 logged = _is_logged_in(ctx)
             except Exception as e:
-                print(f"[Увага] Під час входу сталася помилка: {e}")
+                print(f"Під час входу сталася помилка: {e}")
             finally:
                 try:
                     ctx.close()
                 except Exception:
                     pass
     except RuntimeError as e:
-        print(f"[Помилка] {e}")
+        print(f"{e}")
         return False
     if logged:
-        print("[OK] Вхід у Threads збережено. Тепер можна збирати всі пости та відповіді.")
+        print("Вхід у Threads збережено. Тепер можна збирати всі пости та відповіді.")
     else:
-        print("[Увага] Не бачу збереженого входу. Якщо була кнопка \"Continue as ...\" — натисніть її і дочекайтеся стрічки.")
+        print("Вхід не знайдено. Спробуйте ще раз.")
     return logged
 
 
@@ -515,20 +513,20 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
     t_start = time.time()
     username = parse_threads_username(username)
     if not username:
-        print("[Помилка] Не вдалося визначити нікнейм. Введіть нікнейм або посилання на профіль Threads (не на пост).")
+        print("Не вдалося визначити нікнейм. Введіть нікнейм або посилання на профіль Threads.")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
     def show(cur, total, extra=""):
         if progress:
             progress(cur, total, "Threads", extra)
 
-    print(f"\n[Перевірка] Перевіряємо наявність даних для @{username} (Threads) у базі PostgreSQL...")
+    print(f"\nПеревіряємо @{username} у базі...")
     db_online = database.is_postgres_available()
     if db_online:
         db_prof, db_posts, db_comm = database.fetch_profile_from_db(username, platform=PLATFORM)
     else:
         db_prof, db_posts, db_comm = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-        print("[БД] УВАГА: PostgreSQL не запущено (порт 5433 недоступний) — дані Threads НЕ читаються і НЕ зберігаються в базу (працюємо лише в пам'яті).")
+        print("PostgreSQL не запущено, тому дані не зберігаються в базу.")
 
     existing = {}
     if not db_posts.empty:
@@ -545,9 +543,9 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
         stored_comments = db_comm.groupby(db_comm["shortcode"].astype(str)).size().to_dict()
 
     if existing:
-        print(f"[БД] У базі знайдено {len(existing)} збережених постів. Підключаємося до Threads для оновлень...")
+        print(f"У базі знайдено {len(existing)} збережених постів. Підключаємося до Threads для оновлень...")
     elif db_online:
-        print("[БД] Профіль у базі відсутній. Починаємо первинне завантаження з Threads...")
+        print("Профіль у базі відсутній. Починаємо первинне завантаження з Threads...")
 
     prof_rows: list[dict] = []
     post_rows: list[dict] = []
@@ -570,7 +568,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
             saved["posts"], saved["comms"], saved["prof"] = len(post_rows), len(comm_rows), len(prof_rows)
         else:
             db_down = True
-            print(f"\n[БД] Увага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
+            print(f"\nУвага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
 
     try:
         sync_playwright = _import_playwright()
@@ -607,8 +605,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
                     own = own[:max_posts]
                 real_name = (user or {}).get("username") or (_username_of(own[0]) if own else username)
                 if not logged_in and len(own) <= 12:
-                    print(f"[Підказка] Без входу Threads показує лише кілька останніх постів (знайдено {len(own)}). "
-                          f"Для повного збору виконайте вхід у Threads через меню (вікно браузера).")
+                    print(f"Без входу Threads показує лише {len(own)} останніх постів. Увійдіть у Threads, щоб зібрати все.")
 
                 known = set(existing) | {p["code"] for p in own}
                 prof_rows.append(_profile_row(real_name, user, own[0] if own else None, len(known)))
@@ -648,7 +645,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
                 done = 0
                 for start in range(0, len(to_fetch), REPLY_TABS):
                     if should_stop and should_stop():
-                        print("\n[Зупинка] Збір Threads зупинено користувачем. Зібране збережено.")
+                        print("\nЗбір Threads зупинено користувачем. Зібране збережено.")
                         break
                     chunk = to_fetch[start:start + REPLY_TABS]
                     opened_before = opened
@@ -659,7 +656,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
                         show(done, len(to_fetch), f"{sc} · {row['comments_count']} відп.")
                         if err is not None:
                             sys.stdout.write("\n")
-                            print(f"[Увага] Відповіді для [{sc}] пропущено: {err}")
+                            print(f"Відповіді для [{sc}] пропущено: {err}")
                             continue
                         seen = set()
                         got = 0
@@ -681,7 +678,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
                     if opened > opened_before and opened // LONG_PAUSE_EVERY > opened_before // LONG_PAUSE_EVERY:
                         pause = random.randint(*LONG_PAUSE)
                         sys.stdout.write("\n")
-                        print(f"[Пауза] Оброблено {opened} постів. Відпочиваємо {pause} с, щоб не навантажувати Threads...")
+                        print(f"Оброблено {opened} постів. Відпочиваємо {pause} с, щоб не навантажувати Threads...")
                         time.sleep(pause)
                 if to_fetch:
                     sys.stdout.write("\n")
@@ -697,17 +694,17 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
     except Exception as e:
         scrape_ok = False
         sys.stdout.write("\n")
-        print(f"[Увага] Не вдалося отримати дані з Threads: {e}")
+        print(f"Не вдалося отримати дані з Threads: {e}")
     finally:
         flush()
 
     if scrape_ok:
-        print(f"\n[Синхронізація] Результат перевірки Threads для @{username}:")
+        print(f"\nРезультат перевірки Threads для @{username}:")
         print(f"  • Перевірено публікацій: {stats['checked']}")
         if stats["new"]:
             print(f"  • Нових публікацій додано: {stats['new']}")
         if stats["updated"]:
-            print(f"  • Оновлено (змінилися лайки/відповіді/текст): {stats['updated']}")
+            print(f"  • Оновлено: {stats['updated']}")
         if stats["same"]:
             print(f"  • Без змін: {stats['same']}")
         if comm_rows:
@@ -721,7 +718,7 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
             fin_posts = fin_posts.head(max_posts)
             valid = set(fin_posts["shortcode"])
             fin_comm = fin_comm[fin_comm["shortcode"].isin(valid)] if not fin_comm.empty else pd.DataFrame()
-        print(f"[Готово] Завантажено {len(fin_posts)} постів Threads з бази даних PostgreSQL.")
+        print(f"Завантажено {len(fin_posts)} постів Threads з бази даних PostgreSQL.")
         return fin_prof, fin_posts, fin_comm
 
     mem_prof = pd.concat([db_prof, pd.DataFrame(prof_rows)], ignore_index=True)

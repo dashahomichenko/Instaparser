@@ -5,7 +5,7 @@ import time
 from nicegui import run, ui
 
 from gui import service
-from gui.layout import (C, badge, btn, confirm_scrape_without_login, label_caps, page_frame, page_header,
+from gui.layout import (C, badge, btn, confirm_scrape_without_login, label_caps, notice, page_frame, page_header,
                         platform_tag)
 
 FORMATS = {"1": "Excel + CSV", "2": "Word .docx", "3": "PDF", "0": "Database only"}
@@ -42,9 +42,8 @@ class BatchView:
         self.job_seen_active = bool(service.JOB and service.JOB.active)
         self.auth = None
 
-        right = page_header("Collection / Batch mode", "Multiple accounts in one queue",
-                            "Accounts run automatically with no extra prompts. Progress saves as you go, so after "
-                            "any interruption it picks up right where it left off.")
+        right = page_header("Collection / Batch mode", "Several accounts in a row",
+                            "Progress is saved, so you can stop and continue later.")
         with right:
             self.auth_box = ui.column().classes("items-end gap-2.5")
         with ui.row().classes("w-full gap-6 no-wrap items-start"):
@@ -96,20 +95,19 @@ class BatchView:
                 ui.icon("person_outline", size="18px")
             with self.input.add_slot("append"):
                 ui.button("Add", on_click=self.add_from_input).props("flat dense no-caps text-color=grey-3")
-            ui.label("Separate by commas, spaces, or semicolons, or load a .txt file (one per line). Plain usernames "
-                     "default to the platform selected on the left.").classes("text-[13px] text-[#aaa7ae]")
+            ui.label("Separate with commas or upload a .txt file.").classes("text-[13px] text-[#aaa7ae]")
             upload = ui.upload(auto_upload=True, on_upload=self.upload_txt).props('accept=".txt"').classes("hidden")
             btn("Choose .txt file", "upload_file", "secondary", lambda: upload.run_method("pickFiles")).classes(
                 "self-start")
         with ui.column().classes("w-full gap-2.5"):
             label_caps("2 · Limits")
-            self.max_posts = ui.number("Posts per account (0 = all)", value=o["max_posts"], min=0, step=10,
+            self.max_posts = ui.number("Posts per account, 0 = all", value=o["max_posts"], min=0, step=10,
                                        precision=0).props("outlined dark color=accent").classes("w-full")
-            self.comments = ui.number("Comments per post (fewer runs faster)", value=o["comments_per_post"], min=1,
+            self.comments = ui.number("Comments per post", value=o["comments_per_post"], min=1,
                                       max=5000, step=10, precision=0).props("outlined dark color=accent").classes(
                 "w-full")
             self.photos = ui.switch("Download avatars and post photos", value=o["save_photos"]).props("color=accent")
-            self.videos = ui.switch("Download full videos (slower)", value=o["save_videos"]).props("color=accent")
+            self.videos = ui.switch("Download videos too", value=o["save_videos"]).props("color=accent")
             self.videos.bind_visibility_from(self.photos, "value")
         with ui.column().classes("w-full gap-2.5"):
             label_caps("3 · Export for each account")
@@ -133,7 +131,7 @@ class BatchView:
     def update_skip(self):
         prev = service.batch_previously_done(self.queue, self.fmt.value) if self.queue else set()
         self.previous = prev
-        self.skip.set_text(f"Skip {len(prev)} previously processed account{'s' if len(prev) != 1 else ''}")
+        self.skip.set_text(f"Skip {len(prev)} account{'s' if len(prev) != 1 else ''} done before")
         self.skip.set_visibility(bool(prev))
         if not self.showing_job():
             self.queue_panel.refresh()
@@ -187,6 +185,8 @@ class BatchView:
             return
         if not await confirm_scrape_without_login(accounts):
             return
+        if not await self.instagram_precheck(accounts):
+            return
         o = self.options()
         if o["export_fmt"] != "0":
             try:
@@ -198,11 +198,13 @@ class BatchView:
         service.save_state()
         skip = o["skip_done"] if skip_previous is None else skip_previous
         prev = service.batch_previously_done(accounts, o["export_fmt"]) if skip else set()
-        job_accounts = [{**a, "state": "skipped", "message": "processed in an earlier batch"}
+        job_accounts = [{**a, "state": "skipped", "message": "done before"}
                         if service.key_of(a["platform"], a["username"]) in prev else a for a in accounts]
-        if all(a.get("state") == "skipped" for a in job_accounts):
-            ui.notify("All these accounts were processed earlier. Turn off the skip switch to run them again.",
-                      type="warning")
+        if all(a.get("state") == "skipped" for a in job_accounts) and (
+                o["export_fmt"] == "0" or all(service.export_in_folder(a, o["export_fmt"], o["export_folder"])
+                                              for a in job_accounts)):
+            ui.notify("All these accounts are done already. Turn off the switch to scrape them again.",
+                      type="warning", multi_line=True)
             return
         try:
             service.start_scrape(job_accounts, {
@@ -213,9 +215,30 @@ class BatchView:
             ui.notify(str(e), type="warning")
             return
         self.job_seen_active = True
-        ui.notify(f"Batch started: {sum(a.get('state') != 'skipped' for a in job_accounts)} account(s).", type="info")
+        ui.notify(f"Batch started: {sum(a.get('state') != 'skipped' for a in job_accounts)} accounts.", type="info")
         self.queue_panel.refresh()
         self.files_panel.refresh()
+
+    async def instagram_precheck(self, accounts: list[dict]) -> bool:
+        """Figma dialog "Batch pre-check": like the console, one request to see if Instagram accepts the session."""
+        if not any(a["platform"] == "instagram" for a in accounts):
+            return True
+        try:
+            check = await run.io_bound(service.check_instagram_session)
+        except Exception as e:
+            check = {"block": None, "reply": str(e)}
+        if not check:
+            return True
+        dialog = notice("Session not confirmed", "Run the batch anyway?",
+                        "Instagram did not accept the session check. Starting now may only make the block longer.",
+                        [f"Instagram reply: {check['reply']}", f"{len(accounts)} accounts are waiting in the queue",
+                         "Saved profiles export from the database either way"],
+                        [("Sign in again", "person_outline", "secondary", "signin"),
+                         ("Run anyway", "play_arrow", "primary", "run")], cancel="Cancel")
+        answer = await dialog
+        if answer == "signin":
+            ui.navigate.to("/signin")
+        return answer == "run"
 
     def stop(self):
         if service.JOB and service.JOB.active:
@@ -252,7 +275,7 @@ class BatchView:
         job = service.JOB if self.showing_job() else None
         rows = job.accounts if job else [
             {**a, "state": "skipped" if service.key_of(a["platform"], a["username"]) in getattr(self, "previous", set())
-             else "queued", "message": "processed in an earlier batch", "posts": 0, "comments": 0}
+             else "queued", "message": "done before", "posts": 0, "comments": 0}
             for a in self.queue]
         n = len(rows)
         with ui.column().classes("w-full gap-3 px-5 py-5").style(f"border-bottom:1px solid {C['line']}"):

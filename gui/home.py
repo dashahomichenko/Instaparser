@@ -1,12 +1,24 @@
 """Home dashboard (Figma: "Home Dashboard"): stats, step 1 usernames, step 2 scraping, step 3 giveaway."""
+import os
 from datetime import datetime
 
 from fastapi.responses import RedirectResponse
 from nicegui import run, ui
 
 from gui import service
-from gui.layout import (TONES, alert, badge, btn, coming_soon, confirm_scrape_without_login, label_caps, page_frame,
+from gui.layout import (TONES, alert, badge, btn, confirm_scrape_without_login, label_caps, notice, page_frame,
                         platform_tag, profile_href, stat_card)
+from gui.profile_detail import EXPORT_FORMATS
+
+# Bot checks for the giveaway (same keys as giveaway.BOT_CHECKS)
+BOT_LABELS = {
+    "digits": "5+ digits in a row in the username",
+    "copies": "Same text from 3+ different accounts",
+    "no_letters": "No letters at all (only emoji or @tags)",
+    "links": "A link in the comment",
+    "promo": "Ad phrases (earnings, crypto, “DM me”…)",
+    "flood": "5+ comments from one author on the post",
+}
 
 ACCOUNT_STATES = {  # live job state -> badge
     "queued": ("info", "QUEUED"), "done": ("positive", "DONE"), "db": ("positive", "FROM DB"),
@@ -17,8 +29,8 @@ ACCOUNT_STATES = {  # live job state -> badge
 
 @ui.page("/", title="Instaparser")
 def home_page(step: int = 0):
-    if not service.STATE.get("onboarded") and not service.auth_status()["any"]:
-        return RedirectResponse("/signin")  # first launch: offer to sign in once
+    if not service.SIGNIN_SHOWN:
+        return RedirectResponse("/signin")  # every launch opens on the sign-in page first
     with page_frame("Home"):
         HomeView(step)
 
@@ -59,11 +71,10 @@ class HomeView:
             with ui.column().classes("gap-1.5"):
                 ui.label(f"HOME · {self.platform.upper()}").classes("text-[13px] font-bold text-[#c6aebd]")
                 ui.label("What are we collecting today?").classes("text-[32px] leading-10 font-bold")
-                ui.label("Pick a platform and add your usernames. Scraping, analysis, and giveaways all "
-                         "run in one place.").classes("text-base text-[#aaa7ae] max-w-[500px]")
+                ui.label("Add usernames and start scraping.").classes("text-base text-[#aaa7ae] max-w-[500px]")
             with ui.row().classes("items-center gap-3 no-wrap"):
                 self.db_badge = ui.row().classes("items-center")
-                btn("Word Report", "download", "secondary", self.word_report)
+                btn("Export report", "download", "secondary", self.export_report)
                 btn("New scrape", "play_arrow", "primary", self.new_scrape)
 
     def build_stats(self):
@@ -88,7 +99,7 @@ class HomeView:
             badge("Database online", "positive") if ov["db"] else badge("Database offline", "negative")
         self.st_profiles[0].set_text(f"{ov['profiles']:,}")
         ig, th = ov["instagram"].get("profiles", 0), ov["threads"].get("profiles", 0)
-        self.st_profiles[1].set_text(f"IG {ig:,} · Threads {th:,}" if ov["db"] else "in memory (DB offline)")
+        self.st_profiles[1].set_text(f"IG {ig:,} · Threads {th:,}" if ov["db"] else "in memory only")
         self.st_posts[0].set_text(service.compact_number(ov["posts"]))
         self.st_comments[0].set_text(service.compact_number(ov["comments"]))
         last, prev = ov["last_run"], ov["prev_run"]
@@ -128,10 +139,8 @@ class HomeView:
     def build_step1(self, expanded: bool):
         exp, self.cap1, body = self.step_panel(1, "Add usernames", expanded)
         with body:
-            ui.label("Separate usernames by commas, spaces, or new lines. You can also upload a .txt file with "
-                     "your list. Bare usernames use the platform picked in the sidebar.").classes(
-                "text-[13px] text-[#aaa7ae]")
-            self.input = ui.input(placeholder="@dyvo, @kvitka.ua, https://www.threads.com/@ukr.brand …").props(
+            ui.label("Separate with commas or upload a .txt file.").classes("text-[13px] text-[#aaa7ae]")
+            self.input = ui.input(placeholder="@dyvo, @kvitka.ua …").props(
                 "outlined dense dark color=accent").classes("w-full").on("keydown.enter", self.add_from_input)
             with self.input.add_slot("prepend"):
                 ui.icon("person_outline", size="18px")
@@ -143,16 +152,31 @@ class HomeView:
                     "hidden")
                 btn("Upload .txt", "upload_file", "secondary", lambda: upload.run_method("pickFiles"))
                 btn("Check database", "storage", "secondary", lambda: self.recheck_accounts(notify=True))
+                btn("Sample data", "science", "ghost", self.sample_data)
                 ui.space()
                 btn("Clear", "delete_outline", "ghost", self.clear_accounts)
         return exp
+
+    async def sample_data(self):
+        """Figma dialog "Sample data": the console's made-up coffee shop profile, kept in memory only."""
+        dialog = notice("Demo", "Try it with sample data?",
+                        "Loads a made-up coffee shop profile with 2 posts and 4 comments, so you can try tables, "
+                        "analysis and export without waiting.",
+                        ["Nothing is requested from Instagram", "Sample data stays in memory only",
+                         "Your database is not changed"],
+                        [("Load sample data", "science", "primary", "load")], cancel="Cancel")
+        if await dialog != "load":
+            return
+        r = await run.io_bound(service.load_sample_data)
+        ui.notify(f"Sample profile @{r['username']} loaded.", type="positive")
+        ui.navigate.to(profile_href(r["platform"], r["username"]))
 
     @ui.refreshable_method
     def account_list(self):
         in_db = sum(1 for a in self.accounts if a.get("in_db"))
         checked = all("in_db" in a for a in self.accounts)
         self.cap1.set_text("empty" if not self.accounts else
-                           f"{len(self.accounts)} profiles ({in_db} already in DB)" if checked else
+                           f"{len(self.accounts)} profiles · {in_db} in DB" if checked else
                            f"{len(self.accounts)} profiles · checking database…")
         if not self.accounts:
             return
@@ -249,7 +273,7 @@ class HomeView:
                                               "profile": "Profile only"}, value=opts["mode"]).props("color=accent")
                 with ui.column().classes("flex-1 gap-2.5"):
                     label_caps("Limits")
-                    self.opt_posts = ui.number("Posts per profile (0 = all)", value=opts["max_posts"], min=0,
+                    self.opt_posts = ui.number("Posts per profile, 0 = all", value=opts["max_posts"], min=0,
                                                step=10, precision=0).props("outlined dense dark color=accent").classes(
                         "w-full")
                     self.opt_comments = ui.number("Comments per post", value=opts["comments_per_post"], min=1,
@@ -257,17 +281,17 @@ class HomeView:
                         "outlined dense dark color=accent").classes("w-full")
                     self.opt_comments.bind_visibility_from(self.opt_mode, "value", lambda v: v == "all")
             with ui.column().classes("gap-0"):
-                self.opt_skip = ui.switch("Skip profiles already in DB (use the saved copy, no requests)",
+                self.opt_skip = ui.switch("Skip profiles already in the database",
                                           value=opts["skip_in_db"]).props("color=accent")
                 self.opt_photos = ui.checkbox("Save photos for report", value=opts["save_photos"]).props(
                     "color=accent")
-                self.opt_videos = ui.switch("Also download full videos (large, slow)",
+                self.opt_videos = ui.switch("Download videos too",
                                             value=opts["save_videos"]).props("color=accent")
                 self.opt_videos.bind_visibility_from(self.opt_photos, "value")
 
             with ui.column().classes("w-full gap-2 p-3.5 rounded bg-[#332d3b]"):
                 with ui.row().classes("w-full justify-between no-wrap gap-4"):
-                    self.progress_text = ui.label("Idle. Add usernames in step 1 and press Start.").classes(
+                    self.progress_text = ui.label("Add usernames and press Start.").classes(
                         "text-[13px] truncate")
                     self.time_text = ui.label("").classes("text-[13px] text-[#a6b7c0] whitespace-nowrap")
                 self.progress = ui.linear_progress(0, show_value=False, size="20px", color="accent").props(
@@ -304,7 +328,7 @@ class HomeView:
             return
         self.job_seen_active = True
         self.step2.set_value(True)
-        ui.notify(f"Scraping {len(accounts)} profile(s)…", type="info")
+        ui.notify(f"Scraping {len(accounts)} profiles…", type="info")
         self.update_job_ui()
         self.account_list.refresh()
 
@@ -395,7 +419,7 @@ class HomeView:
         exp, cap, body = self.step_panel(3, "Giveaway Picker", expanded)
         cap.set_text("FAIR DRAW")
         with body:
-            self.ga_url = ui.input(placeholder="Giveaway post URL (instagram.com/p/… or threads.com/@user/post/…)"
+            self.ga_url = ui.input(placeholder="Giveaway post URL"
                                    ).props("outlined dense dark color=accent").classes("w-full")
             with self.ga_url.add_slot("prepend"):
                 ui.icon("link", size="18px")
@@ -410,17 +434,38 @@ class HomeView:
                         self.ga_tags = ui.number(value=2, min=1, max=20, precision=0).props(
                             "dense outlined dark color=accent").classes("w-20")
                         ui.label("friend tags")
-                    with ui.checkbox("Follows account", value=False).props("disable color=accent"):
-                        ui.tooltip("Coming soon: needs the follower list of the account")
+                    with ui.row().classes("items-center gap-2 no-wrap"):
+                        self.ga_follow_on = ui.checkbox("Follows", value=False).props("color=accent")
+                        self.ga_follow = ui.input(placeholder="@post author").props(
+                            "dense outlined dark color=accent").classes("w-36")
+                    self.ga_follow_on.tooltip("The winner has to follow this account. Needs Instagram sign-in.")
                 with ui.column().classes("gap-1"):
                     label_caps("Fairness")
                     self.ga_unique = ui.switch("1 entry per user", value=True).props("color=accent")
-                    self.ga_bots = ui.switch("Filter suspected bots", value=True).props("color=accent")
+                    chosen = service.STATE.get("bot_checks")
+                    chosen = set(BOT_LABELS) & set(chosen) if chosen is not None else {"digits", "copies"}
+                    self.ga_bots = ui.switch("Filter suspected bots", value=service.STATE.get("filter_bots", True),
+                                             on_change=self.save_bot_checks).props("color=accent")
+                    with ui.column().classes("gap-0 pl-9") as self.ga_bot_box:
+                        ui.label("Count as a bot if:").classes("text-[13px] text-[#aaa7ae]")
+                        self.ga_bot_checks = {
+                            key: ui.checkbox(label, value=key in chosen, on_change=self.save_bot_checks).props(
+                                "dense color=accent").classes("text-[13px]")
+                            for key, label in BOT_LABELS.items()}
+                    self.ga_bot_box.bind_visibility_from(self.ga_bots, "value")
             self.winner_box()
             with ui.row().classes("gap-3"):
                 self.pick_btn = btn("Pick winner", "redeem", "primary", lambda: self.draw(again=False))
                 self.again_btn = btn("Draw again", "refresh", "secondary", lambda: self.draw(again=True))
         return exp
+
+    def bot_filter(self) -> list[str]:
+        return [k for k, box in self.ga_bot_checks.items() if box.value] if self.ga_bots.value else []
+
+    def save_bot_checks(self):
+        service.STATE["filter_bots"] = bool(self.ga_bots.value)
+        service.STATE["bot_checks"] = [k for k, box in self.ga_bot_checks.items() if box.value]
+        service.save_state()
 
     @ui.refreshable_method
     def winner_box(self):
@@ -429,14 +474,24 @@ class HomeView:
             return
         with ui.row().classes("w-full items-center gap-3.5 px-4 py-3.5 rounded bg-[#332d3b] no-wrap"):
             with ui.column().classes("flex-1 gap-0.5 min-w-0"):
+                skipped = r.get("not_following") or []
                 if r["winner"]:
                     ui.label(f"@{r['winner']['author']}").classes("text-lg font-semibold")
                     ui.label(f"“{r['winner']['comment_text'][:160]}”").classes("text-[13px] text-[#d5d3d6] truncate")
                 else:
-                    ui.label("No comment matches the rules" if not r["entries"] else "Everyone has been drawn already"
-                             ).classes("text-lg font-semibold")
-                ui.label(f"From {r['entries']:,} entries ({r['comments']:,} comments, {r['source']}) · "
-                         f"seed {r['seed']}").classes("text-[13px] text-[#aaa7ae]")
+                    ui.label("No comment matches the rules" if not r["entries"] else
+                             f"{len(skipped)} drawn people don't follow @{r['must_follow']}" if skipped else
+                             "Everyone has been drawn already").classes("text-lg font-semibold")
+                ui.label(f"{r['entries']:,} entries · seed {r['seed']}").classes("text-[13px] text-[#aaa7ae]")
+                if r.get("must_follow"):
+                    ui.label(f"Follows @{r['must_follow']}" + (f" · skipped {len(skipped)} who don't" if skipped else "")
+                             ).classes("text-[13px] text-[#aaa7ae]")
+                bots = r.get("bots") or {}
+                if bots:
+                    detail = ", ".join(f"{BOT_LABELS[k].lower()}: {n}" for k, n in
+                                       sorted(bots.items(), key=lambda kv: -kv[1]) if k in BOT_LABELS)
+                    ui.label(f"Filtered as bots: {sum(bots.values()):,} ({detail})").classes(
+                        "text-[13px] text-[#aaa7ae]")
             if r["winner"]:
                 badge("Winner", "positive")
 
@@ -454,7 +509,9 @@ class HomeView:
                 service.giveaway, self.ga_url.value,
                 self.ga_word.value if self.ga_word_on.value else "",
                 int(self.ga_tags.value or 0) if self.ga_tags_on.value else 0,
-                bool(self.ga_unique.value), bool(self.ga_bots.value), self.ga_excluded)
+                bool(self.ga_unique.value), self.bot_filter(), self.ga_excluded,
+                must_follow=(self.ga_follow.value or "") if self.ga_follow_on.value else None)
+            self.ga_excluded.extend(self.ga_result.get("not_following") or [])
         except Exception as e:
             ui.notify(str(e), type="negative", multi_line=True)
         finally:
@@ -466,11 +523,10 @@ class HomeView:
     def build_future_steps(self):
         for number, title, caption, target in ((4, "Text Analysis", "Frequency, lemmas, language", "/analysis"),
                                                (5, "BM25 Search", "Search collected comments", "/search"),
-                                               (6, "Mention Graph", "Who tags whom", None),
-                                               (7, "Word Report", "Photos, stats, insights", "/report")):
-            go = (lambda t=target: ui.navigate.to(t)) if target else (lambda t=title: coming_soon(t))
+                                               (6, "Mention Graph", "Who tags whom", "/mentions"),
+                                               (7, "Reports", "Excel + CSV, Word or PDF", "/report")):
             with ui.row().classes("w-full items-center gap-3.5 px-5 py-4 rounded bg-[#28232e] no-wrap "
-                                  "cursor-pointer hover:bg-[#302a37]").on("click", go):
+                                  "cursor-pointer hover:bg-[#302a37]").on("click", lambda t=target: ui.navigate.to(t)):
                 with ui.column().classes("gap-0.5"):
                     ui.label(f"STEP {number}").classes("text-[13px] font-bold text-[#aaa7ae]")
                     ui.label(title).classes("text-lg font-semibold")
@@ -496,8 +552,7 @@ class HomeView:
                 if d:
                     badge(d["status"] if d["status"] not in ("DONE",) else "IN DB", d["status_tone"])
             if not d:
-                ui.label("No profile yet. Scrape one in step 1 and it shows up here.").classes(
-                    "text-[13px] text-[#aaa7ae]")
+                ui.label("No profiles yet.").classes("text-[13px] text-[#aaa7ae]")
             else:
                 with ui.column().classes("gap-1 w-full"):
                     with ui.row().classes("items-center gap-2"):
@@ -531,10 +586,7 @@ class HomeView:
                         lambda: ui.navigate.to(profile_href(d["platform"], d["username"])))
         self.side_tasks()
         if service.LAST_DB_ONLINE is False:
-            alert("PostgreSQL is offline", "Data stays in memory until you start it: "
-                  "docker start instagram_postgres", "warning", "warning")
-        else:
-            alert("Tip", "Check usernames against your database first to save Instagram request limits.")
+            alert("PostgreSQL is offline", "Nothing is saved until the database is on.", "warning", "warning")
 
     @ui.refreshable_method
     def side_tasks(self):
@@ -555,17 +607,58 @@ class HomeView:
                     badge(t["badge"], t["tone"] if t["tone"] in TONES else "neutral")
 
     # ------------------------------------------------------------------ header actions
-    async def word_report(self):
+    async def export_report(self):
         cur = service.STATE.get("current")
-        if not cur:
-            ui.notify("Scrape a profile first, the report is built for the profile shown on the right.",
-                      type="warning")
+        listed = [{"platform": a["platform"], "username": a["username"]} for a in self.accounts]
+        if not cur and not listed:
+            ui.notify("Add profiles in step 1 and scrape them first.", type="warning")
             return
-        ui.notify(f"Building the Word report for @{cur['username']}…", type="info")
-        try:
-            files = await run.io_bound(service.export_report, cur["platform"], cur["username"], "2")
-        except Exception as e:
-            ui.notify(f"Export failed: {e}", type="negative", multi_line=True)
+        scopes = {}
+        if listed:
+            scopes["list"] = f"All {len(listed)} profile{'s' if len(listed) != 1 else ''} from step 1"
+        if cur:
+            scopes["current"] = f"Only @{cur['username']}"
+        with ui.dialog() as dialog, ui.card().classes("w-[500px] gap-4 p-6 bg-[#28232e]"):
+            ui.label("Export reports").classes("text-[22px] font-semibold")
+            label_caps("Profiles")
+            scope = ui.radio(scopes, value=next(iter(scopes))).props("color=accent")
+            label_caps("Format")
+            fmt = ui.radio(EXPORT_FORMATS, value=service.STATE.get("export_fmt") or "2").props("color=accent")
+            limit = ui.number("Posts per profile, 0 = all",
+                              value=service.STATE.get("export_max_posts", 50), min=0, step=10, precision=0).props(
+                "outlined dense dark color=accent").classes("w-full")
+            folder = ui.input("Folder", value=service.STATE.get("export_folder") or service.EXPORT_DIR).props(
+                "outlined dark color=accent").classes("w-full")
+            with folder.add_slot("prepend"):
+                ui.icon("folder_open", size="18px")
+            with ui.row().classes("w-full justify-end gap-3"):
+                btn("Cancel", "close", "ghost", lambda: dialog.submit(None))
+                btn("Export", "download", "primary", lambda: dialog.submit(
+                    (scope.value, fmt.value, int(limit.value or 0), (folder.value or "").strip() or service.EXPORT_DIR)))
+        choice = await dialog
+        if not choice:
             return
-        ui.notify(f"Saved {files[0]}" if files else "Nothing was exported.", type="positive", multi_line=True)
+        scope_value, fmt_value, max_posts, target = choice
+        service.STATE.update(export_fmt=fmt_value, export_folder=target, export_max_posts=max_posts)
+        service.save_state()
+        targets = listed if scope_value == "list" else [cur]
+
+        note = ui.notification(f"Exporting {len(targets)} profiles…",
+                               spinner=True, timeout=None, type="ongoing", multi_line=True)
+        saved, failed = [], []
+        for n, acc in enumerate(targets, 1):
+            note.message = f"Exporting @{acc['username']} · {n} of {len(targets)}…"
+            try:
+                saved += await run.io_bound(service.export_report, acc["platform"], acc["username"], fmt_value,
+                                            target, max_posts or None)
+            except Exception:
+                failed.append(f"@{acc['username']}")
+        note.dismiss()
+        folder_path = os.path.abspath(target)
+        done = len(targets) - len(failed)
+        ui.notify(f"Exported {done} of {len(targets)} profiles to {folder_path}"
+                  + (f". Not exported: {', '.join(failed)}" if failed else ""),
+                  type="positive" if not failed else "warning", multi_line=True, timeout=15000)
+        if saved:
+            service.open_path(folder_path)
         self.side_tasks.refresh()

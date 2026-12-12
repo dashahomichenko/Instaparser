@@ -2,17 +2,16 @@
 import os
 import re
 import tempfile
-from datetime import datetime
 
 from nicegui import run, ui
 
 from gui import analytics, service
-from gui.layout import C, badge, btn, db_status, platform_tag, setup_theme
+from gui.layout import badge, btn, db_status, notice, platform_tag, setup_theme
 
 IG_METHODS = {
-    "browser": "Browser login, verified via REST API",
-    "sessionid": "Signed in with a sessionid cookie",
-    "file": "Instaloader session file",
+    "browser": "Signed in with the browser",
+    "sessionid": "Signed in with sessionid",
+    "file": "Signed in with a session file",
 }
 
 
@@ -20,14 +19,70 @@ IG_METHODS = {
 def signin_page():
     setup_theme()
     ui.query("body").classes("bg-[#201c25] text-[#d5d3d6]")
-    if not service.STATE.get("onboarded"):
-        service.STATE["onboarded"] = True  # the first launch shows this page once
-        service.save_state()
+    service.SIGNIN_SHOWN = True  # shown once per launch, then Home opens normally
     SignInView()
 
 
-def _when(iso: str | None) -> str:
-    return datetime.fromisoformat(iso).strftime("%b %d, %H:%M") if iso else "—"
+async def load_session_file(e):
+    """ui.upload handler for an Instaloader session file (Figma dialog "Load session file")."""
+    data = await e.file.read()
+    guess = re.sub(r"^session-", "", os.path.basename(e.file.name or ""))
+    fields = {}
+
+    def username_field():
+        ui.label("Username").classes("text-[13px] text-[#aaa7ae]")
+        fields["name"] = ui.input(value=guess).props("outlined dark color=accent").classes("w-full")
+        with fields["name"].add_slot("prepend"):
+            ui.icon("person_outline", size="18px")
+
+    dialog = notice("Sign in", "Load an Instaloader session file",
+                    "Use a session file you already have instead of signing in through the browser.",
+                    content=username_field, actions=[("Load session", "person_outline", "primary", "load")],
+                    cancel="Cancel")
+    if await dialog != "load" or not fields["name"].value.strip().lstrip("@"):
+        return
+    username = fields["name"].value.strip().lstrip("@")
+    fd, path = tempfile.mkstemp(prefix="session-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        msg = await run.io_bound(service.load_instagram_session_file, username, path)
+        ui.notify(msg, type="positive")
+    except Exception as ex:
+        ui.notify(f"Could not load the session file: {ex}", type="negative", multi_line=True)
+    finally:
+        os.remove(path)
+
+
+async def confirm_sign_out(title: str, text: str) -> bool:
+    with ui.dialog() as dialog, ui.card().classes("bg-[#28232e] gap-4 p-6 w-[440px]"):
+        ui.label(title).classes("text-lg font-semibold")
+        ui.label(text).classes("text-[13px] text-[#aaa7ae]")
+        with ui.row().classes("w-full justify-end gap-2"):
+            btn("Cancel", None, "ghost", lambda: dialog.submit(False))
+            btn("Sign out", "logout", "danger", lambda: dialog.submit(True))
+    return bool(await dialog)
+
+
+async def sign_out_instagram() -> bool:
+    if not await confirm_sign_out("Sign out of Instagram?", "Your saved Instagram login will be deleted."):
+        return False
+    await run.io_bound(service.sign_out_instagram)
+    ui.notify("Signed out of Instagram.", type="info")
+    return True
+
+
+async def sign_out_threads() -> bool:
+    if not await confirm_sign_out("Sign out of Threads?", "Your saved Threads login will be deleted."):
+        return False
+    try:
+        ok = await run.io_bound(service.sign_out_threads)
+    except RuntimeError as e:
+        ui.notify(str(e), type="warning")
+        return False
+    ui.notify("Signed out of Threads." if ok else "Could not sign out. Close the browser and try again.",
+              type="info" if ok else "negative")
+    return True
 
 
 def _steps(lines: list[str]):
@@ -37,14 +92,6 @@ def _steps(lines: list[str]):
                 ui.label(str(i)).classes("w-6 h-6 shrink-0 flex items-center justify-center text-[13px] font-bold "
                                          "bg-[#332d3b]")
                 ui.label(text).classes("text-[13px] text-[#d5d3d6]")
-
-
-def _kv(rows: list[tuple[str, str]]):
-    with ui.column().classes("w-full gap-2 text-[13px]"):
-        for k, v in rows:
-            with ui.row().classes("w-full justify-between no-wrap"):
-                ui.label(k).classes("text-[#aaa7ae]")
-                ui.label(v).classes("text-right")
 
 
 class SignInView:
@@ -57,7 +104,7 @@ class SignInView:
                 ui.label("instaparser").classes("text-lg font-semibold")
             self.content()
             with ui.row().classes("w-full items-center justify-between"):
-                db_status("PostgreSQL · port 5433")
+                db_status("Database")
                 self.footer_action()
         ui.timer(1.0, self.watch_login)
 
@@ -78,14 +125,11 @@ class SignInView:
     def content(self):
         a = self.auth
         if a["both"]:
-            step, title, text = ("READY", "All connected", "Instagram and Threads are authorized. You can now "
-                                 "collect posts and comments without the anonymous limits.")
+            step, title, text = ("READY", "All connected", "You can start collecting.")
         elif a["any"]:
-            step, title, text = ("ALMOST THERE", "One more account", "Connect the other platform too, or continue "
-                                 "with what you have.")
+            step, title, text = ("ALMOST THERE", "One more account", "Connect the other one, or continue.")
         else:
-            step, title, text = ("SIGN IN", "Connect your accounts", "Instaparser never sees or stores your password. "
-                                 "Sessions stay locally on your computer so you stay signed in next time.")
+            step, title, text = ("SIGN IN", "Connect your accounts", "The app never sees your password.")
         with ui.column().classes("w-full items-center gap-2.5 text-center"):
             ui.label(f"STEP 1 OF 2 · {step}").classes("text-[13px] font-bold text-[#c6aebd]")
             ui.label(title).classes("text-[44px] leading-[52px] font-bold")
@@ -113,14 +157,11 @@ class SignInView:
                     ui.label("One login for both Instagram and Threads").classes("text-[13px] text-[#aaa7ae]")
                 badge("Recommended", "positive")
             ui.label("HOW IT WORKS").classes("text-[13px] font-bold text-[#aaa7ae]")
-            _steps(['Click "Open login window" to launch instagram.com in Chrome or Edge.',
-                    "Log in to your account. Only the browser sees your password, never the app.",
-                    "Threads opens in the same window. If it offers \"Continue as …\", click it.",
-                    "Once both are signed in, the window closes by itself and saves both sessions "
-                    "(or click \"I'm signed in\")."])
+            _steps(['Click "Open login window".',
+                    "Log in to Instagram.",
+                    "Threads opens next. Click \"Continue\" if it asks.",
+                    "The window closes by itself when you're done."])
             self.login_controls("both")
-            ui.label("Sessions are stored in your browser profile folder. Keep it private.").classes(
-                "text-[13px] text-[#aaa7ae]")
 
     def sessionid_method_card(self):
         with self.card():
@@ -135,11 +176,10 @@ class SignInView:
 
     def sessionid_form(self, on_done=None):
         ui.label("HOW TO FIND YOUR SESSIONID").classes("text-[13px] font-bold text-[#aaa7ae]")
-        _steps(["Open instagram.com in a browser where you're already logged in.",
-                "Press F12 and go to the Application tab (Chrome / Edge) or Storage (Firefox).",
-                "In the left sidebar, open Cookies → https://www.instagram.com.",
-                "Copy the sessionid value, or paste the full Cookie header string."])
-        field = ui.input(placeholder="Paste sessionid or cookie string…", password=True,
+        _steps(["Open instagram.com where you're logged in.",
+                "Press F12 and open Application → Cookies.",
+                "Copy the sessionid value."])
+        field = ui.input(placeholder="Paste sessionid…", password=True,
                          password_toggle_button=True).props("outlined dark color=accent").classes("w-full")
         with field.add_slot("prepend"):
             ui.icon("key", size="18px")
@@ -227,8 +267,8 @@ class SignInView:
                 platform_tag("instagram")
                 with ui.column().classes("flex-1 gap-0"):
                     ui.label("Instagram").classes("text-[22px] font-semibold")
-                    ui.label(IG_METHODS.get(ig.get("method"), "Session saved earlier (console app)") if ig["logged_in"]
-                             else "Needed for full comment lists and fewer blocks").classes(
+                    ui.label(IG_METHODS.get(ig.get("method"), "Signed in") if ig["logged_in"]
+                             else "Needed to get all comments").classes(
                         "text-[13px] text-[#aaa7ae]")
                 if not ig["logged_in"]:
                     badge("Not connected", "negative")
@@ -239,16 +279,14 @@ class SignInView:
             if ig["logged_in"]:
                 self.account_box(f"@{ig['username']}" if ig.get("username") else "Unknown account",
                                  {"browser": "signed in via browser with Threads", "sessionid": "signed in with sessionid",
-                                  "file": "loaded from a session file"}.get(ig.get("method"), "session from the console app"))
-                _kv([("Session", "instagram_session.json"), ("Auto-login", "Every launch"),
-                     ("Comments", "REST API"), ("Verified", _when(ig.get("verified")))])
+                                  "file": "loaded from a session file"}.get(ig.get("method"), "saved login"))
                 upload = ui.upload(auto_upload=True, on_upload=self.session_file_uploaded).classes("hidden")
                 with ui.row().classes("gap-2.5"):
                     btn("Use sessionid", "key", "secondary", self.sessionid_dialog)
                     btn("Load session file", "upload_file", "ghost", lambda: upload.run_method("pickFiles"))
                 btn("Sign out", "logout", "ghost", self.sign_out_instagram).classes("self-start")
             else:
-                ui.label("Sign in with the browser (together with Threads) or paste a sessionid.").classes(
+                ui.label("Sign in with the browser or paste a sessionid.").classes(
                     "text-[13px] text-[#aaa7ae]")
                 self.login_controls("both")
                 btn("Use sessionid", "key", "secondary", self.sessionid_dialog).classes("self-start")
@@ -260,17 +298,15 @@ class SignInView:
                 platform_tag("threads")
                 with ui.column().classes("flex-1 gap-0"):
                     ui.label("Threads").classes("text-[22px] font-semibold")
-                    ui.label("Login saved in browser profile" if th["logged_in"]
-                             else "Needed for full post history and reply threads").classes(
+                    ui.label("Signed in" if th["logged_in"]
+                             else "Needed to get all posts and replies").classes(
                         "text-[13px] text-[#aaa7ae]")
                 badge("Connected" if th["logged_in"] else "Not connected", "positive" if th["logged_in"] else "negative")
             if th["logged_in"]:
                 ig_name = self.auth["instagram"].get("username")
                 self.account_box(f"@{ig_name}" if ig_name and th.get("via") == "browser" else "Signed in",
                                  "signed in via Instagram in the browser" if th.get("via") == "browser"
-                                 else "browser profile from the console app")
-                _kv([("Session", "threads_browser_profile/"), ("Full sync", "Posts & replies"),
-                     ("Media", "Not downloaded"), ("Verified", _when(th.get("verified")))])
+                                 else "saved login")
                 login = service.LOGIN
                 if login and login.active and login.target == "threads":
                     self.login_controls("threads")
@@ -279,7 +315,7 @@ class SignInView:
                         "self-start")
                 btn("Sign out", "logout", "ghost", self.sign_out_threads).classes("self-start")
             else:
-                ui.label("Opens threads.com in a browser window. Log in with your Instagram account.").classes(
+                ui.label("Log in with your Instagram account.").classes(
                     "text-[13px] text-[#aaa7ae]")
                 self.login_controls("threads")
 
@@ -299,54 +335,13 @@ class SignInView:
         dialog.open()
 
     async def session_file_uploaded(self, e):
-        data = await e.file.read()
-        guess = re.sub(r"^session-", "", os.path.basename(e.file.name or ""))
-        with ui.dialog() as dialog, ui.card().classes("bg-[#28232e] gap-4 p-6 w-[420px]"):
-            ui.label("Whose session is this?").classes("text-lg font-semibold")
-            name = ui.input("Instagram username", value=guess).props("outlined dark color=accent").classes("w-full")
-            with ui.row().classes("w-full justify-end gap-2"):
-                btn("Cancel", None, "ghost", lambda: dialog.submit(None))
-                btn("Load", "check", "primary", lambda: dialog.submit(name.value.strip().lstrip("@")))
-        username = await dialog
-        if not username:
-            return
-        fd, path = tempfile.mkstemp(prefix="session-")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            msg = await run.io_bound(service.load_instagram_session_file, username, path)
-            ui.notify(msg, type="positive")
-        except Exception as ex:
-            ui.notify(f"Could not load the session file: {ex}", type="negative", multi_line=True)
-        finally:
-            os.remove(path)
+        await load_session_file(e)
         self.refresh()
 
-    async def confirm(self, title: str, text: str) -> bool:
-        with ui.dialog() as dialog, ui.card().classes("bg-[#28232e] gap-4 p-6 w-[440px]"):
-            ui.label(title).classes("text-lg font-semibold")
-            ui.label(text).classes("text-[13px] text-[#aaa7ae]")
-            with ui.row().classes("w-full justify-end gap-2"):
-                btn("Cancel", None, "ghost", lambda: dialog.submit(False))
-                btn("Sign out", "logout", "danger", lambda: dialog.submit(True))
-        return bool(await dialog)
-
     async def sign_out_instagram(self):
-        if await self.confirm("Sign out of Instagram?", "The saved cookies (instagram_session.json) are deleted. "
-                              "You can sign in again any time."):
-            await run.io_bound(service.sign_out_instagram)
-            ui.notify("Signed out of Instagram.", type="info")
+        if await sign_out_instagram():
             self.refresh()
 
     async def sign_out_threads(self):
-        if not await self.confirm("Sign out of Threads?", "The Threads browser profile folder "
-                                  "(threads_browser_profile/) is deleted, with the login saved in it."):
-            return
-        try:
-            ok = await run.io_bound(service.sign_out_threads)
-        except RuntimeError as e:
-            ui.notify(str(e), type="warning")
-            return
-        ui.notify("Signed out of Threads." if ok else "Could not delete the profile folder (is a browser using it?).",
-                  type="info" if ok else "negative")
-        self.refresh()
+        if await sign_out_threads():
+            self.refresh()

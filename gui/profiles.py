@@ -250,7 +250,7 @@ class ProfilesView:
         if a is None:
             with ui.row().classes("items-center gap-2 text-[13px] text-[#aaa7ae]"):
                 ui.spinner(size="sm", color="accent")
-                ui.label("Analysing comments (lemmas, languages)…")
+                ui.label("Analysing comments…")
         else:
             self.month_chart(a["months"])
             self.lemmas(a["lemmas"])
@@ -285,13 +285,13 @@ class ProfilesView:
                 badge("Active", "info")
                 eta = job.eta_seconds()
                 ui.label(f"Scraping · post {job.current} of {job.total or '?'}"
-                         + (f" (~{service.clock(eta)} left)" if eta is not None else "")).classes(
+                         + (f" · ~{service.clock(eta)} left" if eta is not None else "")).classes(
                     "text-[13px] text-[#a6b7c0]")
                 ui.linear_progress(job.current / job.total if job.total else 0, show_value=False, size="20px",
                                    color="accent").props("square track-color=dark")
             elif live:
                 badge("Queued", "info")
-                ui.label("Waiting for its turn in the current scrape.").classes("text-[13px] text-[#a6b7c0]")
+                ui.label("Waiting in the queue.").classes("text-[13px] text-[#a6b7c0]")
             else:
                 badge(d["status"], d["status_tone"])
                 when = datetime.fromisoformat(d["last_collected"]).strftime("%b %d, %H:%M") \
@@ -324,7 +324,6 @@ class ProfilesView:
                 for i in (0, 3, 6, 9, len(bars) - 1):
                     if i < len(bars):
                         ui.label(bars[i]["label"])
-            ui.label("Grouped by the month the post was published.").classes("text-[11px] text-[#aaa7ae]")
 
     def lemmas(self, lemmas: list[dict]):
         if not lemmas:
@@ -366,7 +365,7 @@ class ProfilesView:
             ui.notify(str(e), type="warning")
             return
         self.job_was_active = True
-        ui.notify(f"Fetching new posts for @{d['username']}. Progress is on the Home page too.", type="info")
+        ui.notify(f"Updating @{d['username']}…", type="info")
         self.drawer.refresh()
 
     async def confirm_delete(self, d: dict):

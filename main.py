@@ -5,6 +5,7 @@ import json
 import time
 import random
 import getpass
+from collections import Counter
 from datetime import datetime, timedelta
 import pandas as pd
 import instaloader
@@ -26,6 +27,7 @@ if hasattr(sys.stderr, "reconfigure"):
 import database
 import threads_parser
 import nlp_engine
+import giveaway
 
 # Кешування сесії Instagram на диску для автоматичного входу без повторного введення
 SESSION_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instagram_session.json")
@@ -59,6 +61,7 @@ MEDIA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media")
 MEDIA_MAX_SIDE = 640  # довша сторона зображення після стиснення, px
 # У пакетному режимі не ставимо запитань про "забагато постів"
 AUTO_CONFIRM_LARGE = False
+LARGE_DOWNLOAD_ASK = None  # застосунок підставляє свою функцію (requested, available) -> max_posts і питає у вікні
 
 
 def _media_folder(username: str) -> str:
@@ -148,24 +151,25 @@ def confirm_large_download(requested: int | None, available: int) -> int | None:
     Якщо кількість постів до завантаження завелика — просить підтвердження.
     'n' -> користувач вводить інше число. Повертає (можливо нове) max_posts; None = усі.
     """
+    if LARGE_DOWNLOAD_ASK:
+        return LARGE_DOWNLOAD_ASK(requested, available)
     if AUTO_CONFIRM_LARGE:
         return requested
     while True:
         target = min(requested, available) if requested else available
         if target <= LARGE_DOWNLOAD_THRESHOLD:
             return requested
-        print(f"\n[Увага] Кількість постів завелика: {target} (понад {LARGE_DOWNLOAD_THRESHOLD}). "
-              f"Це займе багато часу й може спричинити ліміти Instagram.")
-        ans = input(f"Продовжити й завантажити всі {target}? (y/n): ").strip().lower()
+        print(f"\nЦе багато постів: {target}. Збір буде довгим, Instagram може заблокувати запити.")
+        ans = input(f"Завантажити всі {target}? y/n: ").strip().lower()
         if ans in ("y", "yes", "т", "так", "д"):
             return requested
-        new_val = input(f"Введіть іншу кількість постів (1-{available}, Enter = {LARGE_DOWNLOAD_THRESHOLD}): ").strip()
+        new_val = input(f"Скільки постів тоді? Enter = {LARGE_DOWNLOAD_THRESHOLD}: ").strip()
         if not new_val:
             return LARGE_DOWNLOAD_THRESHOLD
         if new_val.isdigit() and int(new_val) > 0:
             requested = int(new_val)
         else:
-            print("[Помилка] Введіть додатне ціле число.")
+            print("Введіть додатне ціле число.")
 
 
 def classify_instagram_error(err) -> str | None:
@@ -203,17 +207,13 @@ def print_instagram_block(category: str, detail: str):
         # Сесія з кукі без підтвердженого нікнейму зберігається як "невідомий ..." — не показуємо це як @нікнейм
         who = f"акаунта @{name}" if name and not name.startswith("невідомий") else "вашого акаунта"
     else:
-        who = "вашої IP-адреси (без входу в акаунт)"
+        who = "вашої IP-адреси"
     if category == "checkpoint":
-        print(f"\n[Сесія] Instagram вимагає підтвердити вхід для {who}. "
-              "Відкрийте Instagram у браузері або застосунку, підтвердьте, що це ви, і повторіть збір.")
+        print(f"\nInstagram просить підтвердити вхід для {who}. Підтвердіть у браузері й спробуйте ще раз.")
     elif category == "login":
-        print(f"\n[Сесія] Instagram більше не приймає збережену сесію {who}. "
-              "Увійдіть в Instagram у браузері, скопіюйте новий sessionid і введіть його через пункт меню "
-              "«Авторизація через cookies (sessionid)».")
+        print(f"\nСесія {who} більше не працює. Введіть новий sessionid через пункт «Вхід в Instagram».")
     else:
-        print(f"\n[Ліміт Instagram] Instagram тимчасово блокує запити з {who}. "
-              "Зачекайте кілька годин і не запускайте збір у цей час: кожна нова спроба подовжує блокування.")
+        print(f"\nInstagram тимчасово блокує запити з {who}. Спробуйте через кілька годин.")
     print(f"  Відповідь Instagram: {detail}")
 
 
@@ -228,7 +228,7 @@ def iphone_json_with_retry(L, path: str, params: dict, attempts: int = 6):
                 raise
             wait = min(30 * (2 ** i), 600)
             sys.stdout.write("\n")
-            print(f"[Мережа] Помилка запиту ({type(e).__name__}). Повтор {i + 1}/{attempts - 1} через {wait} с...")
+            print(f"Помилка запиту ({type(e).__name__}). Повтор {i + 1}/{attempts - 1} через {wait} с...")
             time.sleep(wait)
 
 
@@ -270,12 +270,12 @@ def load_cached_session(L: instaloader.Instaloader) -> bool:
             L.context.username = username
             CURRENT_SESSION["logged_in"] = True
             CURRENT_SESSION["username"] = username
-            print(f"[Сесія] Знайдено збережену сесію Instagram для @{username}. Підключено!")
+            print(f"Знайдено збережену сесію Instagram для @{username}. Підключено!")
             return True
         elif "sessionid" in cookies:
             CURRENT_SESSION["logged_in"] = True
             CURRENT_SESSION["username"] = "невідомий"
-            print("[Сесія] Знайдено збережені кукі sessionid. Автоматично підключено!")
+            print("Знайдено збережені кукі sessionid. Автоматично підключено!")
             return True
     except Exception:
         pass
@@ -313,8 +313,7 @@ class VisibleRateController(instaloader.RateController):
         if secs > 15:
             until = datetime.now() + timedelta(seconds=secs)
             sys.stdout.write("\n")
-            print(f"[Ліміт запитів] Забагато запитів до Instagram за останні 30 хв. "
-                  f"Чекаємо {format_duration(secs)} (до {until:%H:%M}), щоб сесію не заблокували...")
+            print(f"Забагато запитів до Instagram. Чекаємо {format_duration(secs)}, до {until:%H:%M}...")
         super().sleep(secs)
 
 
@@ -381,8 +380,8 @@ def login_via_cookie() -> bool:
     Цей підхід повністю обходить блокування Meta 401 / checkpoints, які виникають при вході через логін і пароль.
     """
     if CURRENT_SESSION.get("logged_in"):
-        print(f"\n[Сесія активна] Ви вже підключені як @{CURRENT_SESSION.get('username')}.")
-        print("1 - Оновити sessionid (ввести нові кукі)")
+        print(f"\nВи вже підключені як @{CURRENT_SESSION.get('username')}.")
+        print("1 - Ввести новий sessionid")
         print("2 - Завантажити інший файл сесії")
         print("0 - Повернутися до головного меню\n")
         re_choice = input("Ваш вибір (0-2): ").strip()
@@ -396,8 +395,7 @@ def login_via_cookie() -> bool:
         print("\n" + "=" * 65)
         print("   🔑 АВТОРИЗАЦІЯ В INSTAGRAM ЧЕРЕЗ COOKIES / ФАЙЛ СЕСІЇ")
         print("=" * 65)
-        print("Цей метод використовує відкриту сесію з браузера без виклику перевірок Meta.")
-        print("1 - Ввести значення куки 'sessionid' з браузера (Chrome / Edge / Firefox)")
+        print("1 - Ввести sessionid з браузера")
         print("2 - Завантажити готовий файл сесії Instaloader")
         print("0 - Повернутися назад\n")
 
@@ -405,16 +403,14 @@ def login_via_cookie() -> bool:
     L = get_instaloader_instance()
 
     if auth_choice == "1":
-        print("\nЯк знайти sessionid у браузері (Chrome / Firefox / Edge):")
-        print("  1. Відкрийте instagram.com у браузері, де ви вже увійшли у свій профіль.")
-        print("  2. Натисніть клавішу F12 (або праву кнопку миші -> Перевірити / Inspect).")
-        print("  3. Перейдіть на вкладку Application (у Chrome/Edge) або Storage (у Firefox).")
-        print("  4. Зліва у списку відкрийте Cookies -> https://www.instagram.com.")
-        print("  5. Скопіюйте значення 'sessionid' (або можна весь рядок кукі з заголовка Cookie).\n")
+        print("\nЯк знайти sessionid:")
+        print("  1. Відкрийте instagram.com, де ви вже увійшли.")
+        print("  2. Натисніть F12 і відкрийте Application -> Cookies.")
+        print("  3. Скопіюйте значення sessionid.\n")
 
-        raw_cookie = input("Вставте sessionid або рядок кукі (Enter для відміни): ").strip().strip('"').strip("'")
+        raw_cookie = input("Вставте sessionid, Enter = скасувати: ").strip().strip('"').strip("'")
         if not raw_cookie:
-            print("[!] Авторизацію скасовано.")
+            print("Авторизацію скасовано.")
             return False
 
         # Парсимо кукі: користувач міг вставити повний рядок кукі або просто sessionid
@@ -430,7 +426,7 @@ def login_via_cookie() -> bool:
 
         session_id = cookies_to_set.get("sessionid")
         if not session_id:
-            print("[Помилка] Не знайдено параметра sessionid у введених даних.")
+            print("Не знайдено параметра sessionid у введених даних.")
             return False
 
         try:
@@ -462,7 +458,7 @@ def login_via_cookie() -> bool:
                 CURRENT_SESSION["logged_in"] = True
                 CURRENT_SESSION["username"] = username
                 save_cached_session(L, username)
-                print(f"[OK] Успішно підключено сесію Instagram для акаунта @{username}!")
+                print(f"Успішно підключено сесію Instagram для акаунта @{username}!")
                 print(f"  🔒 Сесію збережено: вона діятиме автоматично при наступних запусках.\n")
                 return True
             else:
@@ -471,7 +467,7 @@ def login_via_cookie() -> bool:
                 CURRENT_SESSION["logged_in"] = True
                 CURRENT_SESSION["username"] = display_name
                 save_cached_session(L, None)
-                print(f"[Увага] Кукі встановлено, але Instagram не підтвердив сесію ({display_name}).")
+                print(f"Кукі встановлено, але Instagram не підтвердив сесію ({display_name}).")
                 if block:
                     print_instagram_block(block, detail)
                 else:
@@ -479,12 +475,12 @@ def login_via_cookie() -> bool:
                 print("  Якщо збір не працює — увійдіть в Instagram у браузері заново і введіть новий sessionid.\n")
                 return True
         except Exception as e:
-            print(f"[Помилка підключення sessionid]: {e}\n")
+            print(f"Помилка підключення sessionid: {e}\n")
             return False
 
     elif auth_choice == "2":
         username = input("Введіть нікнейм профілю для сесії: ").strip()
-        filename = input("Введіть шлях до файлу сесії (наприклад session-username): ").strip().strip('"')
+        filename = input("Шлях до файлу сесії: ").strip().strip('"')
         try:
             reset_instagram_auth(L)
             if filename and os.path.exists(filename):
@@ -495,10 +491,10 @@ def login_via_cookie() -> bool:
             CURRENT_SESSION["logged_in"] = True
             CURRENT_SESSION["username"] = username
             save_cached_session(L, username)
-            print(f"[OK] Успішно завантажено файл сесії для @{username}!\n")
+            print(f"Успішно завантажено файл сесії для @{username}!\n")
             return True
         except Exception as e:
-            print(f"[Помилка файлу сесії]: {e}\n")
+            print(f"Помилка файлу сесії: {e}\n")
             return False
 
     return False
@@ -571,15 +567,15 @@ def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd
     Завантажує коментарі для вже відкритих постів за допомогою підключеної сесії cookies.
     """
     if df_posts is None or df_posts.empty:
-        print("[!] Немає завантажених постів для збору коментарів.")
+        print("Немає завантажених постів для збору коментарів.")
         return df_comm_existing
 
     L = get_instaloader_instance()
     if not (CURRENT_SESSION.get("logged_in") or L.context.is_logged_in):
-        print("[!] Для збору коментарів спочатку підключіть кукі через пункт 8.")
+        print("Для збору коментарів спочатку підключіть кукі через пункт 8.")
         return df_comm_existing
 
-    print(f"\n[Коментарі] Починаємо збір коментарів для {len(df_posts)} публікацій...")
+    print(f"\nПочинаємо збір коментарів для {len(df_posts)} публікацій...")
     new_comms = []
     saved_upto = 0       # скільки елементів new_comms уже збережено в БД
     posts_since_save = 0
@@ -626,10 +622,10 @@ def sync_comments_for_current_posts(df_posts: pd.DataFrame, df_comm_existing: pd
             database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(new_comms[saved_upto:]))
         updated_comm = pd.concat([df_comm_existing, df_new_c], ignore_index=True)
         updated_comm = updated_comm.drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
-        print(f"[OK] Успішно завантажено {len(new_comms)} коментарів та збережено в PostgreSQL!\n")
+        print(f"Успішно завантажено {len(new_comms)} коментарів та збережено в PostgreSQL!\n")
         return updated_comm
     else:
-        print("[!] Не вдалося отримати коментарі (можливо, коментарі відсутні або Instagram вимагає оновлення sessionid).\n")
+        print("Не вдалося отримати коментарі.\n")
         return df_comm_existing
 
 
@@ -669,7 +665,7 @@ def parse_profile_input(text: str):
 
 
 def ask_platform() -> str:
-    ans = input("Платформа: 1 - Instagram, 2 - Threads (Enter = Instagram): ").strip().lower()
+    ans = input("Платформа: 1 - Instagram, 2 - Threads. Enter = Instagram: ").strip().lower()
     return "threads" if ans in ("2", "t", "threads", "тредс") else "instagram"
 
 
@@ -742,7 +738,7 @@ def print_clean_table(df: pd.DataFrame, max_col_width: int = 42):
     Повністю захищена від помилок TypeError з float/NaN/None.
     """
     if df is None or df.empty:
-        print("\n[Даних поки немає]\n")
+        print("\nДаних поки немає\n")
         return
 
     cols = [str(c) for c in df.columns]
@@ -785,7 +781,7 @@ def print_clean_table(df: pd.DataFrame, max_col_width: int = 42):
 def print_posts_with_comments(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
     """Виводить кожен пост і одразу під ним список коментарів, які до нього належать."""
     if df_posts is None or df_posts.empty:
-        print("\n[Пости відсутні]\n")
+        print("\nПости відсутні\n")
         return
 
     print("\n" + "=" * 65)
@@ -801,19 +797,19 @@ def print_posts_with_comments(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
 
         post_comments = comm_by_post.get(sc, pd.DataFrame())
 
-        print(f"\n[ПОСТ #{idx}] Код: [{sc}] | Лайків: {likes} | Коментарів в Instagram: {c_count}")
+        print(f"\nПОСТ #{idx} · {sc} · лайків: {likes} · коментарів: {c_count}")
         print(f"  Опис: {caption[:120]}..." if len(caption) > 120 else f"  Опис: {caption}")
         print(f"  Зібрано коментарів: {len(post_comments)}")
 
         if post_comments.empty:
-            print("    └─ (Коментарі відсутні або приховані Instagram)")
+            print("    └─ коментарів немає")
         else:
             for c_idx, (_, c_row) in enumerate(post_comments.iterrows(), start=1):
                 author = c_row.get("author", "unknown")
                 text = clean_xml_text(c_row.get("comment_text", ""))
                 is_last = (c_idx == len(post_comments))
                 prefix = "    └──" if is_last else "    ├──"
-                print(f"{prefix} [@{author}]: {text}")
+                print(f"{prefix} @{author}: {text}")
 
     print("\n" + "=" * 65)
 
@@ -875,9 +871,9 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
     CURRENT_SESSION["last_block"] = None
     username = get_username(url)
     if not username:
-        print("[Помилка] Не вдалося визначити нікнейм. Введіть нікнейм або посилання на профіль (не на пост).")
+        print("Не вдалося визначити нікнейм. Введіть нікнейм або посилання на профіль.")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-    print(f"\n[Перевірка] Перевіряємо наявність даних для @{username} у базі PostgreSQL...")
+    print(f"\nПеревіряємо наявність даних для @{username} у базі PostgreSQL...")
 
     # 1. Завантажуємо наявні дані з бази для порівняння
     db_online = database.is_postgres_available()
@@ -885,7 +881,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
         db_prof, db_posts, db_comm = database.fetch_profile_from_db(username)
     else:
         db_prof, db_posts, db_comm = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-        print("[БД] УВАГА: PostgreSQL не запущено (порт 5433 недоступний) — дані НЕ читаються і НЕ зберігаються в базу (працюємо лише в пам'яті).")
+        print("PostgreSQL не запущено, тому дані не зберігаються в базу.")
 
     existing_posts_map = {}
     if not db_posts.empty:
@@ -900,10 +896,10 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
                 }
 
     if existing_posts_map:
-        print(f"[БД] У базі знайдено {len(existing_posts_map)} збережених постів для @{username}.")
-        print("[Синхронізація] Підключаємося до Instagram для перевірки нових постів та оновлень...")
+        print(f"У базі знайдено {len(existing_posts_map)} збережених постів для @{username}.")
+        print("Підключаємося до Instagram для перевірки нових постів та оновлень...")
     elif db_online:
-        print(f"[БД] Профіль @{username} у базі відсутній. Починаємо первинне завантаження з Instagram...")
+        print(f"Профіль @{username} у базі відсутній. Починаємо первинне завантаження з Instagram...")
 
     new_prof_data = []
     posts_to_upsert = []
@@ -934,7 +930,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
             new_comm_data.clear()
         else:
             db_down = True  # не повторюємо невдалі спроби (кожна може чекати тайм-аут)
-            print(f"\n[БД] Увага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
+            print(f"\nУвага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
 
     try:
         L = get_instaloader_instance()
@@ -1062,7 +1058,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
                                 flush_batch()
                                 pause = random.randint(*BATCH_PAUSE_SECONDS)
                                 sys.stdout.write("\n")
-                                print(f"[Пауза] Оброблено {processed_count} постів. Відпочиваємо {pause} с, щоб не отримати ліміт...")
+                                print(f"Оброблено {processed_count} постів. Відпочиваємо {pause} с, щоб не отримати ліміт...")
                                 time.sleep(pause)
 
                             if max_posts is not None and processed_count >= max_posts:
@@ -1072,7 +1068,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
                                 break
 
                         if should_stop and should_stop():
-                            print("\n[Зупинка] Збір Instagram зупинено користувачем. Зібране збережено.")
+                            print("\nЗбір Instagram зупинено користувачем. Зібране збережено.")
                             break
                         if max_posts is not None and processed_count >= max_posts:
                             break
@@ -1094,8 +1090,8 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
                 if classify_instagram_error(mobile_err):
                     raise
                 mobile_synced = False
-                print(f"\n[Instagram API] Мобільний API не відповів: {short_error(mobile_err)}")
-                print("[Instagram API] Пробуємо резервний веб-метод...")
+                print(f"\nМобільний API не відповів: {short_error(mobile_err)}")
+                print("Пробуємо резервний веб-метод...")
 
         # 2. Якщо мобільний API не був використаний (анонімний режим без cookies) — резервний Instaloader Profile
         if not mobile_synced:
@@ -1119,7 +1115,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
 
             for post in profile.get_posts():
                 if should_stop and should_stop():
-                    print("\n[Зупинка] Збір Instagram зупинено користувачем. Зібране збережено.")
+                    print("\nЗбір Instagram зупинено користувачем. Зібране збережено.")
                     break
                 sc = str(post.shortcode).strip()
                 likes = post.likes if post.likes is not None else 0
@@ -1203,7 +1199,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
             CURRENT_SESSION["last_block"] = (block, short_error(e))
             print_instagram_block(block, short_error(e))
         else:
-            print(f"\n[Увага] Не вдалося перевірити онлайн-оновлення в Instagram: {e}")
+            print(f"\nНе вдалося перевірити онлайн-оновлення в Instagram: {e}")
 
         # Зберігаємо все, що встигли зібрати до помилки
         if posts_to_upsert or new_comm_data or new_prof_data:
@@ -1219,7 +1215,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
             db_prof, db_posts, db_comm = fresh_prof, fresh_posts, fresh_comm
 
         if not db_posts.empty:
-            print(f"[БД] Працюємо в автономному режимі: використовуємо збережені дані з бази PostgreSQL ({len(db_posts)} постів).")
+            print(f"Instagram недоступний, беремо {len(db_posts)} постів із бази.")
             print(f"  • Витрачено часу: {format_duration(time.time() - t_start)}")
             sliced_posts = db_posts.head(max_posts) if max_posts is not None else db_posts
             valid_scs = set(sliced_posts["shortcode"])
@@ -1234,21 +1230,21 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
     if not df_upsert_posts.empty or not df_new_comm.empty or not df_new_prof.empty:
         ok, msg = database.save_to_postgres(df_new_prof, df_upsert_posts, df_new_comm)
         if not ok and not db_down:
-            print(f"\n[БД] Увага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
+            print(f"\nУвага: не вдалося зберегти в PostgreSQL ({msg}). Дані лишаються в пам'яті.")
 
     # Виводимо детальний звіт синхронізації
-    print(f"\n[Синхронізація] Результат перевірки з Instagram для @{username}:")
+    print(f"\nРезультат перевірки з Instagram для @{username}:")
     print(f"  • Перевірено публікацій: {processed_count}")
     if new_posts_count > 0:
         print(f"  • Нових публікацій додано до бази: {new_posts_count}")
     if updated_posts_count > 0:
-        print(f"  • Існуючих публікацій оновлено (змінилися лайки/коментарі/опис): {updated_posts_count}")
+        print(f"  • Оновлено публікацій: {updated_posts_count}")
     if unchanged_posts_count > 0:
-        print(f"  • Без змін (вже актуальні в базі): {unchanged_posts_count}")
+        print(f"  • Без змін: {unchanged_posts_count}")
     if total_comments + len(new_comm_data) > 0:
         print(f"  • Отримано коментарів: {total_comments + len(new_comm_data)}")
     if new_posts_count == 0 and updated_posts_count == 0 and processed_count > 0:
-        print(f"  • Усі перевірені публікації ({processed_count} шт.) в базі даних повністю актуальні.")
+        print(f"  • Усі {processed_count} публікацій уже актуальні.")
     print(f"  • Витрачено часу: {format_duration(time.time() - t_start)}")
 
     # Отримуємо фінальні актуальні дані з PostgreSQL
@@ -1258,7 +1254,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
             final_posts = final_posts.head(max_posts)
             valid_scs = set(final_posts["shortcode"])
             final_comm = final_comm[final_comm["shortcode"].isin(valid_scs)] if not final_comm.empty else pd.DataFrame()
-        print(f"[Готово] Завантажено {len(final_posts)} актуальних постів з бази даних PostgreSQL.")
+        print(f"Завантажено {len(final_posts)} актуальних постів з бази даних PostgreSQL.")
         return final_prof, final_posts, final_comm
 
     # Якщо PostgreSQL виявився недоступним — використовуємо таблиці в пам'яті
@@ -1278,11 +1274,11 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
 
 def ask_and_get_profile():
     """Запитує посилання на профіль та автоматично отримує або синхронізує дані з БД."""
-    url = input("Введіть посилання або нікнейм профілю (Instagram або Threads): ").strip()
+    url = input("Посилання або нікнейм профілю: ").strip()
     platform, _ = parse_profile_input(url)
     if platform is None:
         platform = ask_platform()
-    limit_str = input("Скільки постів потрібно? (Натисніть Enter, щоб зібрати ВСІ доступні): ").strip()
+    limit_str = input("Скільки постів зібрати? Enter = усі: ").strip()
     max_posts = int(limit_str) if limit_str.isdigit() and int(limit_str) > 0 else None
     return collect_profile(platform, url, max_posts)
 
@@ -1291,10 +1287,10 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
                               platform: str = "instagram") -> pd.DataFrame:
     """Імпортує коментарі з файлу CSV, Excel (.xlsx) або JSON без потреби входити в Instagram."""
     print("\n--- ІМПОРТ КОМЕНТАРІВ ІЗ ФАЙЛУ ---")
-    file_path = input("Введіть шлях до файлу (.csv, .xlsx або .json): ").strip().strip('"')
+    file_path = input("Шлях до файлу .csv, .xlsx або .json: ").strip().strip('"')
 
     if not os.path.exists(file_path):
-        print("[Помилка] Файл не знайдено.")
+        print("Файл не знайдено.")
         return df_comm_existing
 
     try:
@@ -1307,18 +1303,18 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
                 except Exception:
                     continue
             if raw_df is None:
-                print("[Помилка] Не вдалося розпізнати кодування CSV файлу.")
+                print("Не вдалося розпізнати кодування CSV файлу.")
                 return df_comm_existing
         elif file_path.endswith((".xlsx", ".xls")):
             raw_df = pd.read_excel(file_path)
         elif file_path.endswith(".json"):
             raw_df = pd.read_json(file_path)
         else:
-            print("[Помилка] Підтримуються лише .csv, .xlsx та .json")
+            print("Підтримуються лише .csv, .xlsx та .json")
             return df_comm_existing
 
         if raw_df.empty:
-            print("[Увага] Обраний файл порожній.")
+            print("Обраний файл порожній.")
             return df_comm_existing
 
         col_map = {}
@@ -1335,7 +1331,7 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
 
         if "shortcode" not in raw_df.columns:
             fallback_sc = str(df_posts_existing["shortcode"].iloc[0]) if (df_posts_existing is not None and not df_posts_existing.empty) else "Post_1"
-            default_post = input(f"Вкажіть код поста для прив'язки коментарів (Enter = {fallback_sc}): ").strip()
+            default_post = input(f"Код поста для цих коментарів, Enter = {fallback_sc}: ").strip()
             raw_df["shortcode"] = default_post if default_post else fallback_sc
 
         if "author" not in raw_df.columns:
@@ -1351,11 +1347,11 @@ def import_comments_from_file(df_comm_existing: pd.DataFrame, df_posts_existing:
 
         updated_comm = pd.concat([df_comm_existing, clean_imported], ignore_index=True)
         updated_comm = updated_comm.drop_duplicates(subset=["shortcode", "author", "comment_text"], keep="first")
-        print(f"[OK] Успішно імпортовано {len(clean_imported)} коментарів!")
+        print(f"Успішно імпортовано {len(clean_imported)} коментарів!")
         return updated_comm
 
     except Exception as e:
-        print(f"[Помилка імпорту файлу]: {e}")
+        print(f"Помилка імпорту файлу: {e}")
         return df_comm_existing
 
 
@@ -1411,6 +1407,23 @@ def make_export_stem(df_prof) -> str:
     return f"{user}_{stamp}" if user else stamp
 
 
+EXPORT_FILE_KINDS = {"1": ("data", ".xlsx"), "2": ("report", ".docx"), "3": ("report", ".pdf")}
+
+
+def find_existing_export(folder: str, platform: str, username: str, fmt: str) -> str | None:
+    """Шлях до вже створеного звіту цього акаунта в цьому форматі в теці (або None)."""
+    kind = EXPORT_FILE_KINDS.get(str(fmt))
+    if not kind or not folder or not os.path.isdir(folder):
+        return None
+    user = re.sub(r"[^\w.-]", "", username or "")
+    pattern = re.compile(rf"^{re.escape(platform)}_{kind[0]}_{re.escape(user)}_"
+                         rf"\d{{4}}-\d{{2}}-\d{{2}}_\d{{2}}-\d{{2}}-\d{{2}}{re.escape(kind[1])}$", re.IGNORECASE)
+    for name in sorted(os.listdir(folder)):
+        if pattern.match(name):
+            return os.path.join(folder, name)
+    return None
+
+
 def _add_picture(doc, path: str, width_cm: float):
     """Вставляє зображення у Word, якщо файл існує (помилки вставки не зупиняють експорт)."""
     from docx.shared import Cm
@@ -1447,13 +1460,13 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
     """
     if fmt is None:
         print("\n--- ОБЕРІТЬ ФОРМАТ ЕКСПОРТУ ---")
-        print("1 - Таблиця Excel (.xlsx) та CSV")
-        print("2 - Документ Word (.docx) з коментарями під кожним постом (+ фото, якщо завантажені)")
-        print("3 - Документ PDF (.pdf)")
-        fmt = input("Ваш вибір (1, 2 або 3): ").strip()
+        print("1 - Excel + CSV")
+        print("2 - Word")
+        print("3 - PDF")
+        fmt = input("Ваш вибір (1-3): ").strip()
 
     if folder is None:
-        folder = input("Введіть шлях до теки (Enter = поточна тека): ").strip().strip('"')
+        folder = input("Тека для файлів, Enter = поточна: ").strip().strip('"')
     if not folder:
         folder = "."
     os.makedirs(folder, exist_ok=True)
@@ -1487,7 +1500,7 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
         s_posts.to_csv(posts_csv, index=False, encoding="utf-8-sig")
         s_comm.to_csv(comm_csv, index=False, encoding="utf-8-sig")
         created_files.extend([excel_path, prof_csv, posts_csv, comm_csv])
-        print(f"[OK] Таблиці збережено у теку: {os.path.abspath(folder)}")
+        print(f"Таблиці збережено у теку: {os.path.abspath(folder)}")
 
     elif fmt in ("2", "3"):
         docx_path = os.path.join(folder, f"{prefix}_report_{stem}.docx")
@@ -1560,17 +1573,17 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
 
         if fmt == "2":
             created_files.append(docx_path)
-            print(f"[OK] Word-файл збережено: {os.path.abspath(docx_path)}")
+            print(f"Word-файл збережено: {os.path.abspath(docx_path)}")
         else:
             pdf_path = os.path.join(folder, f"{prefix}_report_{stem}.pdf")
             try:
                 from docx2pdf import convert
                 convert(docx_path, pdf_path)
                 created_files.append(pdf_path)
-                print(f"[OK] PDF-файл збережено: {os.path.abspath(pdf_path)}")
+                print(f"PDF-файл збережено: {os.path.abspath(pdf_path)}")
             except Exception as e:
                 created_files.append(docx_path)
-                print(f"[Увага] Не вдалося конвертувати у PDF ({e}). Збережено Word: {os.path.abspath(docx_path)}")
+                print(f"Не вдалося конвертувати у PDF ({e}). Збережено Word: {os.path.abspath(docx_path)}")
 
     return created_files
 
@@ -1580,7 +1593,7 @@ BATCH_PROGRESS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 
 def _ask_yes_no(question: str, default: bool = False) -> bool:
     hint = "Y/n" if default else "y/N"
-    ans = input(f"{question} ({hint}): ").strip().lower()
+    ans = input(f"{question} {hint}: ").strip().lower()
     if not ans:
         return default
     return ans in ("y", "yes", "т", "так", "д", "1")
@@ -1590,12 +1603,12 @@ def configure_collection_settings():
     """Запитує налаштування швидкості та медіа (діють для всіх наступних збірок)."""
     global MAX_COMMENTS_PER_POST, DOWNLOAD_MEDIA, DOWNLOAD_VIDEOS
     print("\n--- НАЛАШТУВАННЯ ЗБОРУ ---")
-    val = input(f"Максимум коментарів під одним постом (зараз {MAX_COMMENTS_PER_POST}, Enter = без змін, менше = швидше): ").strip()
+    val = input(f"Коментарів на пост, зараз {MAX_COMMENTS_PER_POST}. Enter = залишити: ").strip()
     if val.isdigit() and int(val) > 0:
         MAX_COMMENTS_PER_POST = int(val)
     DOWNLOAD_MEDIA = _ask_yes_no("Завантажувати аватар і фото постів (для відео — обкладинка)?", DOWNLOAD_MEDIA)
     DOWNLOAD_VIDEOS = _ask_yes_no("Завантажувати ще й повні відео (великі файли, значно довше)?", DOWNLOAD_VIDEOS) if DOWNLOAD_MEDIA else False
-    print(f"[OK] Коментарів на пост: {MAX_COMMENTS_PER_POST} | Фото: {'так' if DOWNLOAD_MEDIA else 'ні'} | Відео: {'так' if DOWNLOAD_VIDEOS else 'ні'}")
+    print(f"Коментарів на пост: {MAX_COMMENTS_PER_POST} | Фото: {'так' if DOWNLOAD_MEDIA else 'ні'} | Відео: {'так' if DOWNLOAD_VIDEOS else 'ні'}")
 
 
 def _load_batch_progress() -> dict:
@@ -1638,17 +1651,17 @@ def check_instagram_before_batch() -> bool:
     """
     L = get_instaloader_instance()
     if not (CURRENT_SESSION.get("logged_in") or L.context.is_logged_in):
-        print("[Сесія] Ви не авторизовані в Instagram: без cookies Instagram віддає мало даних і швидко блокує запити.")
+        print("Ви не авторизовані в Instagram: без cookies Instagram віддає мало даних і швидко блокує запити.")
         return True
-    print("[Сесія] Перевіряємо, чи Instagram приймає вашу сесію...")
+    print("Перевіряємо, чи Instagram приймає вашу сесію...")
     username, block, detail = probe_instagram_session(L)
     if username:
-        print(f"[Сесія] Сесія Instagram @{username} працює.")
+        print(f"Сесія Instagram @{username} працює.")
         return True
     if block:
         print_instagram_block(block, detail)
     else:
-        print(f"[Сесія] Не вдалося перевірити сесію Instagram: {detail}")
+        print(f"Не вдалося перевірити сесію Instagram: {detail}")
     return _ask_yes_no("Все одно запустити пакет?", False)
 
 
@@ -1658,8 +1671,8 @@ def run_batch_mode():
     прогрес зберігається (після збою можна продовжити), кожен акаунт експортується окремо.
     """
     global AUTO_CONFIRM_LARGE
-    print("\n=== ПАКЕТНИЙ РЕЖИМ (кілька акаунтів) ===")
-    src = input("Введіть нікнейми/посилання через кому або шлях до .txt файлу (по одному в рядку): ").strip().strip('"')
+    print("\n=== ПАКЕТНИЙ РЕЖИМ ===")
+    src = input("Нікнейми через кому або шлях до .txt файлу: ").strip().strip('"')
     raw = ""
     if src and os.path.isfile(src):
         with open(src, "r", encoding="utf-8-sig") as f:
@@ -1678,18 +1691,18 @@ def run_batch_mode():
         if u and (platform, u) not in accounts:
             accounts.append((platform, u))
     if not accounts:
-        print("[Помилка] Не знайдено жодного нікнейму.")
+        print("Не знайдено жодного нікнейму.")
         return
 
-    limit_str = input("Скільки останніх постів брати з кожного акаунту? (Enter = усі): ").strip()
+    limit_str = input("Скільки постів з кожного акаунту? Enter = усі: ").strip()
     max_posts = int(limit_str) if limit_str.isdigit() and int(limit_str) > 0 else None
     configure_collection_settings()
 
-    print("\nФормат експорту для кожного акаунту: 1 - Excel+CSV, 2 - Word, 3 - PDF, 0 - не експортувати (лише в базу)")
-    fmt = input("Ваш вибір (0-3, Enter = 2): ").strip() or "2"
+    print("\nФормат файлів: 1 - Excel + CSV, 2 - Word, 3 - PDF, 0 - без файлів")
+    fmt = input("Ваш вибір, Enter = 2: ").strip() or "2"
     folder = "."
     if fmt in ("1", "2", "3"):
-        folder = input("Тека для файлів (Enter = поточна): ").strip().strip('"') or "."
+        folder = input("Тека для файлів, Enter = поточна: ").strip().strip('"') or "."
 
     progress = _load_batch_progress()
     done = set(progress.get("done", []))
@@ -1708,19 +1721,32 @@ def run_batch_mode():
         progress["done_by_fmt"] = {k: sorted(v) for k, v in done_by_fmt.items() if v}
         _save_batch_progress(progress)
 
-    todo = [a for a in accounts if _key(a) not in fmt_done]
-    if len(todo) < len(accounts):
-        if _ask_yes_no(f"{len(accounts) - len(todo)} акаунтів вже експортовано в цей формат раніше. Пропустити їх?", True):
-            pass
+    # Акаунти, уже зібрані/експортовані раніше: повторно з Instagram їх не збираємо.
+    # Пропускаємо лише ті, чий звіт у цьому форматі вже лежить у вибраній теці;
+    # решту експортуємо в теку з PostgreSQL без запитів до Instagram.
+    previous = [a for a in accounts if _key(a) in fmt_done]
+    in_folder = [a for a in previous if find_existing_export(folder, a[0], a[1], fmt)]
+    skip_previous = False
+    if previous:
+        if fmt in ("1", "2", "3"):
+            missing = len(previous) - len(in_folder)
+            question = (f"{len(previous)} акаунтів уже експортовано в цей формат раніше "
+                        f"({len(in_folder)} з них уже є в цій теці"
+                        + (f", {missing} буде збережено в теку з бази без повторного збору" if missing else "")
+                        + "). Не збирати їх повторно?")
         else:
-            todo = list(accounts)
+            question = f"{len(previous)} акаунтів уже збережено в базу раніше. Пропустити їх?"
+        skip_previous = _ask_yes_no(question, True)
+    already_done = (in_folder if fmt in ("1", "2", "3") else previous) if skip_previous else []
+    todo = [a for a in accounts if a not in already_done]
+    from_db_only = set(_key(a) for a in previous) if skip_previous else set()
 
-    print(f"\n[Пакет] Акаунтів у черзі: {len(todo)}")
+    print(f"\nАкаунтів у черзі: {len(todo)}")
     if not database.is_postgres_available():
-        print("[БД] УВАГА: PostgreSQL не запущено (порт 5433 недоступний)! Миттєвий експорт із бази та збереження в БД зараз не працюють — запустіть Docker (docker start instagram_postgres).")
+        print("PostgreSQL не запущено, тому дані не зберігаються в базу.")
 
     def _may_export_from_db(acc):
-        return fmt in ("1", "2", "3") and _key(acc) in done
+        return fmt in ("1", "2", "3") and (_key(acc) in done or _key(acc) in from_db_only)
 
     # (категорія, текст відповіді Instagram), коли збір з Instagram у цьому пакеті зупинено через блокування
     instagram_stop = None
@@ -1730,7 +1756,7 @@ def run_batch_mode():
 
     if any(a[0] == "instagram" and not _may_export_from_db(a) for a in todo):
         if not check_instagram_before_batch():
-            print("[Пакет] Пакет не запущено.")
+            print("Пакет не запущено.")
             return
 
     AUTO_CONFIRM_LARGE = True
@@ -1752,23 +1778,25 @@ def run_batch_mode():
             try:
                 # Якщо профіль уже зібраний раніше (наприклад, у іншому форматі) і є в PostgreSQL —
                 # експортуємо новий формат миттєво з БД без повторного парсингу й очікувань
-                if fmt in ("1", "2", "3") and _key(acc) in done:
+                if _may_export_from_db(acc):
                     db_p, db_ps, db_c = database.fetch_profile_from_db(acc[1], platform=acc[0])
                     if db_ps is not None and not db_ps.empty:
                         if max_posts is not None:
                             db_ps = db_ps.head(max_posts)
                             valid_scs = set(db_ps["shortcode"])
                             db_c = db_c[db_c["shortcode"].isin(valid_scs)] if (db_c is not None and not db_c.empty) else pd.DataFrame()
-                        print(f"[БД] Миттєвий експорт із PostgreSQL без повторного збору ({len(db_ps)} постів)...")
+                        print(f"Беремо {len(db_ps)} постів із бази, без нового збору...")
                         export_data(db_p, db_ps, db_c, fmt=fmt, folder=folder)
                         fmt_done.add(_key(acc))
                         _persist_progress()
                         exported_from_db = True
                         succeeded.append(u)
-                        print(f"[Пакет] {u} експортовано з БД за {format_duration(time.time() - t0)}: "
+                        print(f"{u} експортовано з БД за {format_duration(time.time() - t0)}: "
                               f"постів {len(db_ps)}, коментарів {0 if db_c is None else len(db_c)}")
                     elif not database.is_postgres_available():
-                        print("[БД] Профіль уже був у batch_progress.json, але PostgreSQL зараз офлайн — неможливо експортувати з бази без повторного збору.")
+                        print("Профіль уже збирали, але база вимкнена, тож збираємо заново.")
+                    else:
+                        print("Профілю немає в базі — збираємо його з Instagram заново.")
 
                 if not exported_from_db:
                     df_p, df_ps, df_c = collect_profile(acc[0], acc[1], max_posts)
@@ -1780,13 +1808,13 @@ def run_batch_mode():
                     fmt_done.add(_key(acc))
                     _persist_progress()
                     succeeded.append(u)
-                    print(f"[Пакет] {u} готово за {format_duration(time.time() - t0)}: "
+                    print(f"{u} готово за {format_duration(time.time() - t0)}: "
                           f"постів {len(df_ps)}, коментарів {0 if df_c is None else len(df_c)}")
             except KeyboardInterrupt:
                 raise
             except Exception as e:
                 failed.append(u)
-                print(f"[Пакет] {u} пропущено через помилку: {e}")
+                print(f"{u} пропущено через помилку: {e}")
 
             if acc[0] == "instagram" and not exported_from_db:
                 block = CURRENT_SESSION.get("last_block")
@@ -1797,51 +1825,51 @@ def run_batch_mode():
                     if block[0] in ("login", "checkpoint"):
                         # Недійсна сесія чи checkpoint самі не минуть — далі пробувати марно
                         instagram_stop = block
-                        print("\n[Пакет] Без робочої сесії Instagram решту Instagram-акаунтів пропускаємо.")
+                        print("\nБез робочої сесії Instagram решту Instagram-акаунтів пропускаємо.")
                     elif consecutive_blocks >= BATCH_MAX_CONSECUTIVE_BLOCKS:
                         instagram_stop = block
-                        print(f"\n[Пакет] Instagram заблокував запити для {consecutive_blocks} акаунтів поспіль. "
-                              "Зупиняємо збір з Instagram, щоб не подовжувати блокування.")
+                        print(f"\nInstagram заблокував {consecutive_blocks} акаунти поспіль, зупиняємо збір.")
 
             more_work = any(not _skipped_by_block(a) for a in todo[n:])
             if more_work and not exported_from_db:
                 pause = random.randint(15, 30)
-                print(f"[Пауза] Між акаунтами {pause} с...")
+                print(f"Між акаунтами {pause} с...")
                 time.sleep(pause)
     except KeyboardInterrupt:
-        print("\n[Пакет] Зупинено користувачем. Прогрес збережено — під час наступного запуску можна продовжити.")
+        print("\nЗупинено користувачем. Прогрес збережено — під час наступного запуску можна продовжити.")
     finally:
         AUTO_CONFIRM_LARGE = False
 
-    print(f"\n[Пакет] Завершено за {format_duration(time.time() - started)}. Успішно в цьому запуску: {len(succeeded)}/{len(todo)}.")
-    if len(todo) < len(accounts):
-        print(f"[Пакет] Ще {len(accounts) - len(todo)} акаунтів експортовано в цей формат раніше — їх пропущено.")
+    print(f"\nЗавершено за {format_duration(time.time() - started)}. Успішно в цьому запуску: {len(succeeded)}/{len(todo)}.")
+    if already_done:
+        where = "їхні файли вже є в цій теці" if fmt in ("1", "2", "3") else "вони вже є в базі"
+        print(f"Ще {len(already_done)} акаунтів пропущено — {where}.")
     if failed:
-        print(f"[Пакет] З помилкою: {', '.join(failed)} — під час наступного запуску пакет повторить лише їх.")
+        print(f"З помилкою: {', '.join(failed)} — під час наступного запуску пакет повторить лише їх.")
     if blocked_skipped:
-        print(f"[Пакет] Не оброблено через блокування Instagram: {', '.join(blocked_skipped)}.")
+        print(f"Не оброблено через блокування Instagram: {', '.join(blocked_skipped)}.")
     if instagram_stop:
         when = {
             "login": "після того, як введете новий sessionid",
             "checkpoint": "після того, як підтвердите вхід в Instagram",
         }.get(instagram_stop[0], "через кілька годин")
-        print(f"[Пакет] Запустіть пакет повторно {when} — він продовжить з необроблених акаунтів.")
+        print(f"Запустіть пакет повторно {when} — він продовжить з необроблених акаунтів.")
 
 
 def load_profile_from_db_cli():
     """Завантажує збережений профіль безпосередньо з PostgreSQL без мережевих запитів."""
     if not database.is_postgres_available():
-        print("\n[БД] PostgreSQL не запущено (порт 5433 недоступний). Спочатку запустіть Docker-контейнер.")
+        print("\nPostgreSQL не запущено. Спочатку запустіть базу.")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     profiles = database.list_profiles("all")
     if not profiles:
-        print("\n[БД] У базі PostgreSQL поки немає збережених профілів.")
+        print("\nУ базі PostgreSQL поки немає збережених профілів.")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     print("\n--- ЗБЕРЕЖЕНІ ПРОФІЛІ У POSTGRESQL ---")
     for i, p in enumerate(profiles, 1):
         plat_tag = "Threads" if p["platform"] == "threads" else "IG"
-        print(f"{i:>3}. [{plat_tag}] @{p['username']} — постів: {p['stored_posts']}, коментарів: {p['stored_comments']}")
-    ans = input("Введіть номер або нікнейм (Enter = скасувати): ").strip()
+        print(f"{i:>3}. @{p['username']} · {plat_tag} · постів: {p['stored_posts']}, коментарів: {p['stored_comments']}")
+    ans = input("Номер або нікнейм, Enter = скасувати: ").strip()
     if not ans:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     chosen = None
@@ -1851,7 +1879,7 @@ def load_profile_from_db_cli():
         clean = ans.lstrip("@").lower()
         chosen = next((p for p in profiles if p["username"].lower() == clean), None)
     if not chosen:
-        print("[Помилка] Профіль не знайдено.")
+        print("Профіль не знайдено.")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     return database.fetch_profile_from_db(chosen["username"], platform=chosen["platform"])
 
@@ -1868,20 +1896,20 @@ def _analysis_texts(df_posts: pd.DataFrame, df_comm: pd.DataFrame, source: str) 
 
 def run_linguistic_analysis(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
     """Етап 4: частоти лем, біграми, @згадки та хмара слів."""
-    src = input("Що аналізувати? c - коментарі, p - описи постів, a - все (Enter = c): ").strip().lower() or "c"
+    src = input("Що аналізувати? c - коментарі, p - описи постів, a - все. Enter = c: ").strip().lower() or "c"
     texts = _analysis_texts(df_posts, df_comm, src if src in ("c", "p", "a") else "c")
     if not texts:
-        print("\n[Немає текстів для аналізу. Спершу зберіть профіль або імпортуйте коментарі.]")
+        print("\nНемає текстів для аналізу. Спершу зберіть профіль або імпортуйте коментарі.")
         return
 
-    print(f"\n--- ЛІНГВІСТИЧНИЙ АНАЛІЗ ({len(texts)} текстів) ---")
+    print(f"\n--- АНАЛІЗ ТЕКСТУ · {len(texts)} текстів ---")
     words = nlp_engine.get_word_frequencies(texts, top_n=25)
-    print("\nТоп-25 лем (початкових форм слів):")
+    print("\nТоп-25 слів:")
     for i, (w, c) in enumerate(words, 1):
         print(f"{i:>3}. {w:<22} {c}")
 
     bigrams = nlp_engine.get_bigram_frequencies(texts, top_n=15)
-    print("\nТоп-15 словосполучень (біграм):")
+    print("\nТоп-15 пар слів:")
     for i, (b, c) in enumerate(bigrams, 1):
         print(f"{i:>3}. {b:<30} {c}")
 
@@ -1892,7 +1920,7 @@ def run_linguistic_analysis(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
             print(f"  @{name:<25} {c}")
 
     if _ask_yes_no("Створити хмару слів (PNG)?", default=True):
-        folder = input("Тека для картинки (Enter = поточна): ").strip().strip('"') or "."
+        folder = input("Тека для картинки, Enter = поточна: ").strip().strip('"') or "."
         try:
             os.makedirs(folder, exist_ok=True)
         except OSError as e:
@@ -1903,23 +1931,420 @@ def run_linguistic_analysis(df_posts: pd.DataFrame, df_comm: pd.DataFrame):
         print(f"Хмару слів збережено: {os.path.abspath(path)}" if path else "Не вдалося створити хмару слів.")
 
 
-def run_bm25_search(df_comm: pd.DataFrame):
-    """Етап 5: ранжований пошук коментарів за Okapi BM25."""
-    if df_comm is None or df_comm.empty:
-        print("\n[Коментарів у пам'яті немає — шукати ніде.]")
+def _build_corpus_search(profiles):
+    """Готує пошук по коментарях профілів бази (None = усіх) зі шкалою прогресу в консолі."""
+    import threading
+    import corpus_search
+    progress, box = {}, {}
+
+    def work():
+        try:
+            box["engine"] = corpus_search.CorpusSearch(profiles, progress)
+        except Exception as e:  # покажемо в головному потоці
+            box["error"] = e
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    print("Готуємо коментарі. Перший раз це може зайняти хвилину.")
+    while worker.is_alive():
+        worker.join(0.5)
+        if progress.get("stage") == "lemmatizing" and progress.get("total"):
+            render_progress_bar(progress["done"], progress["total"], prefix="Підготовка коментарів")
+    print()
+    if "error" in box:
+        print(f"Не вдалося підготувати пошук: {short_error(box['error'])}")
+    return box.get("engine")
+
+
+def run_bm25_search(df_prof: pd.DataFrame, df_comm: pd.DataFrame):
+    """Етап 5: ранжований пошук коментарів за Okapi BM25 — у відкритому профілі, кількох або всіх профілях бази."""
+    import corpus_search
+    owner = _profile_owner(df_prof)
+    have_local = df_comm is not None and not df_comm.empty
+    scope = ""
+    if database.is_postgres_available():
+        saved = database.list_profiles("all")
+        print("\n--- ПОШУК OKAPI BM25 ---\nДе шукати?")
+        if have_local:
+            print(f"  Enter - у відкритому профілі{' @' + owner if owner else ''}")
+        print(f"  a - в усіх профілях бази, {len(saved)} шт.")
+        print("  або нікнейми через кому, наприклад: tsnua, usa")
+        scope = input("Ваш вибір: ").strip()
+        if not scope and not have_local:
+            print("Коментарів у пам'яті немає — введіть a або нікнейми профілів.")
+            return
+    elif not have_local:
+        print("\nКоментарів у пам'яті немає, а PostgreSQL офлайн — шукати ніде.")
         return
-    print(f"\n--- ПОШУК OKAPI BM25 (корпус: {len(df_comm)} коментарів) ---")
-    engine = nlp_engine.BM25Search(df_comm)
+
+    if scope:
+        if scope.lower() in ("a", "all", "усі", "все", "всі"):
+            profiles, label = None, "усі профілі бази"
+        else:
+            profiles, missing = corpus_search.resolve_profiles(scope, saved)
+            if missing:
+                print("Не знайдено в базі: " + ", ".join(missing))
+            if not profiles:
+                return
+            label = ", ".join(f"@{u}" + (" (Threads)" if plat == "threads" else "") for plat, u in profiles)
+        engine = _build_corpus_search(profiles)
+        if engine is None:
+            return
+        size, many, searched_all = engine.size, profiles is None or len(profiles) > 1, profiles is None
+    else:
+        engine, size, many, searched_all = nlp_engine.BM25Search(df_comm), len(df_comm), False, False
+        label = f"@{owner}" if owner else "відкритий профіль"
+    if not size:
+        print("У вибраних профілях немає коментарів.")
+        return
+    print(f"\nКорпус: {size} коментарів · {label}")
     while True:
-        query = input("Пошуковий запит (Enter = повернутись у меню): ").strip()
+        query = input("Пошуковий запит, Enter = назад: ").strip()
         if not query:
             return
-        res = engine.search(query, top_k=15)
+        res, similar = engine.search_with_suggestions(query, top_k=15)
+        if similar:
+            spelled = "; ".join(f"«{w}» → {', '.join(opts)}" for w, opts in similar.items())
+            print(f"Точних збігів немає. Шукаємо за схожим написанням: {spelled}")
         if res.empty:
-            print("Нічого не знайдено.")
+            print("Нічого не знайдено. Спробуйте інше слово" + ("." if searched_all else " або пошук в усіх профілях."))
             continue
-        cols = [c for c in ("bm25_score", "author", "comment_text", "shortcode") if c in res.columns]
+        if many:  # той самий нікнейм може бути і в Instagram, і в Threads
+            res = res.assign(profile=[f"{u} (Threads)" if plat == "threads" else u
+                                      for u, plat in zip(res["profile"], res["platform"])])
+        cols = [c for c in ("bm25_score", "profile", "author", "comment_text", "shortcode")
+                if c in res.columns and (c != "profile" or many)]
         print_clean_table(res[cols])
+
+
+def _ask_int(question: str, default: int, minimum: int = 0) -> int:
+    while True:
+        raw = input(f"{question}, Enter = {default}: ").strip()
+        if not raw:
+            return default
+        if raw.isdigit() and int(raw) >= minimum:
+            return int(raw)
+        print(f"Введіть ціле число від {minimum}.")
+
+
+def _ask_output_folder(prompt: str = "Тека для файлу (Enter = поточна): ") -> str | None:
+    folder = input(prompt).strip().strip('"') or "."
+    try:
+        os.makedirs(folder, exist_ok=True)
+        return folder
+    except OSError as e:
+        print(f"Не вдалося використати теку «{folder}»: {e}")
+        return None
+
+
+def _profile_owner(df_prof: pd.DataFrame) -> str:
+    if df_prof is None or df_prof.empty or "username" not in df_prof:
+        return ""
+    return str(df_prof.iloc[0].get("username") or "").strip()
+
+
+def _one_line(text, limit: int) -> str:
+    text = re.sub(r"\s+", " ", clean_xml_text(text)).strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _short_date(value) -> str:
+    d = pd.to_datetime(value, errors="coerce")
+    return "" if pd.isna(d) else d.strftime("%d.%m.%Y")
+
+
+def run_giveaway(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame):
+    """Етап 7: розіграш серед коментарів — правила відбору, чесне відтворюване жеребкування, звіт у Excel."""
+    if df_comm is None or df_comm.empty:
+        print("\nКоментарів немає. Спершу зберіть профіль.")
+        return
+    owner = _profile_owner(df_prof)
+    counts = df_comm["shortcode"].astype(str).value_counts()
+    print(f"\n--- РОЗІГРАШ · {len(df_comm)} коментарів ---")
+
+    choices = []  # (shortcode, коментарів, дата, опис) — найновіші пости спершу
+    if df_posts is not None and not df_posts.empty:
+        ordered = df_posts.assign(_d=pd.to_datetime(df_posts.get("post_date"), errors="coerce")).sort_values(
+            "_d", ascending=False, na_position="last")
+        for r in ordered.to_dict("records"):
+            sc = str(r.get("shortcode") or "")
+            if counts.get(sc):
+                choices.append((sc, int(counts[sc]), _short_date(r.get("post_date")), _one_line(r.get("post_caption"), 50)))
+    known = {c[0] for c in choices}
+    choices += [(sc, int(n), "", "") for sc, n in counts.items() if sc not in known]
+    shown = choices[:20]
+    for i, (sc, n, date, cap) in enumerate(shown, 1):
+        print(f"{i:>3}. {sc:<13} {date:<10} {n:>6} комент.  {cap}")
+    if len(choices) > len(shown):
+        print(f"     … і ще {len(choices) - len(shown)} постів")
+
+    pick = input("Номер, код або посилання на пост, Enter = усі: ").strip()
+    post = ""
+    if pick.isdigit() and 1 <= int(pick) <= len(shown):
+        post = shown[int(pick) - 1][0]
+    elif pick:
+        m = re.search(r"/(?:p|reel|post)/([\w-]+)", pick)
+        post = m.group(1) if m else pick
+        if post not in counts:
+            print(f"Коментарів під постом «{post}» у пам'яті немає.")
+            return
+    sub = df_comm if not post else df_comm[df_comm["shortcode"].astype(str) == post]
+
+    print("\nПравила відбору:")
+    word = input("Обов'язкове слово, Enter = без нього: ").strip()
+    min_tags = _ask_int("Скільки друзів треба відмітити через @", 0)
+    one_per_user = _ask_yes_no("Один автор = один шанс (повторні коментарі не збільшують шанси)?", True)
+    filter_bots = []
+    if _ask_yes_no("Відсіяти схожих на ботів?", True):
+        keys = list(giveaway.BOT_CHECKS)
+        print("Ознаки бота:")
+        for i, k in enumerate(keys, 1):
+            print(f"  {i} - {giveaway.BOT_CHECKS[k]}")
+        default = ",".join(str(keys.index(k) + 1) for k in giveaway.DEFAULT_BOT_CHECKS)
+        picked = input(f"Які ознаки враховувати? Номери через кому (Enter = {default}): ").strip() or default
+        filter_bots = [keys[int(x) - 1] for x in re.findall(r"\d+", picked) if 1 <= int(x) <= len(keys)]
+        filter_bots = list(dict.fromkeys(filter_bots)) or list(giveaway.DEFAULT_BOT_CHECKS)
+    extra = input("Кого ще виключити? Нікнейми через кому, Enter = нікого: ").strip()
+    exclude = {owner} | {x.strip().lstrip("@") for x in re.split(r"[,;\s]+", extra) if x.strip()}
+    exclude.discard("")
+
+    bot_details = Counter()
+    pool, rejected = giveaway.screen_comments(sub.to_dict("records"), word, min_tags, one_per_user, filter_bots,
+                                              exclude, bot_details=bot_details)
+    print(f"\nДопущено учасників: {len(pool)} із {len(sub)} коментарів.")
+    for reason, n in rejected.most_common():
+        print(f"  відсіяно — {giveaway.REJECT_REASONS[reason]}: {n}")
+        if reason == "bot":
+            for check, m in bot_details.most_common():
+                print(f"      • {giveaway.BOT_CHECKS[check]}: {m}")
+    if not pool:
+        print("Ніхто не відповідає цим правилам. Спробуйте м'якші умови.")
+        return
+
+    authors = len({c["author"].lower() for c in pool})
+    count = min(_ask_int("Скільки переможців обрати", 1, minimum=1), authors)
+    seed = input("Зерно жеребкування, Enter = зараз: ").strip() or giveaway.make_seed()
+    winners = giveaway.draw_winners(pool, seed, count)
+    print(f"\n🎉 Переможці · зерно «{seed}» · учасників {len(pool)}:")
+    for i, w in enumerate(winners, 1):
+        print(f"  {i}. @{w['author']} — {_one_line(w['comment_text'], 100)}")
+    print("З тим самим зерном результат завжди однаковий.")
+
+    reserve = 0
+    while len(winners) < authors and _ask_yes_no("Обрати запасного переможця (наприклад, хтось не відповів)?", False):
+        reserve += 1
+        extra_win = giveaway.draw_winners(pool, f"{seed}/запасний {reserve}", 1, exclude={w["author"] for w in winners})
+        winners += extra_win
+        print(f"  Запасний {reserve}: @{extra_win[0]['author']} — {_one_line(extra_win[0]['comment_text'], 100)}")
+
+    if not _ask_yes_no("Зберегти правила, переможців і список учасників у Excel (.xlsx)?", True):
+        return
+    folder = _ask_output_folder()
+    if folder is None:
+        return
+    rules = {
+        "Профіль": f"@{owner}" if owner else "—", "Пост": post or "усі коментарі",
+        "Обов'язкове слово": word or "—", "Мінімум відмічених друзів @": min_tags,
+        "Один автор = один шанс": "так" if one_per_user else "ні", "Фільтр ботів": "; ".join(giveaway.BOT_CHECKS[k] for k in filter_bots) or "ні",
+        "Виключені акаунти": ", ".join(f"@{x}" for x in sorted(exclude)) or "—",
+        "Коментарів усього": len(sub), "Допущено учасників": len(pool),
+        "Зерно жеребкування": seed, "Запасних переможців": reserve,
+        "Дата розіграшу": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    stem = re.sub(r"[^\w.-]", "", owner) or "comments"
+    path = os.path.join(folder, f"giveaway_{stem}_{post or 'all'}_{datetime.now():%Y-%m-%d_%H-%M-%S}.xlsx")
+    try:
+        with pd.ExcelWriter(path, engine="openpyxl") as writer:
+            for sheet, table in giveaway.result_tables(pool, winners, rules).items():
+                _sanitize_df_for_excel(table).to_excel(writer, sheet_name=sheet, index=False)
+        print(f"Звіт розіграшу збережено: {os.path.abspath(path)}")
+    except Exception as e:
+        print(f"Не вдалося зберегти звіт: {short_error(e)}")
+
+
+def _offer_graph_html(G, filename: str, title: str):
+    """Пропонує зберегти граф як інтерактивну HTML-сторінку і відкриває її в браузері."""
+    import webbrowser
+    from pathlib import Path
+    import osint
+    if not _ask_yes_no("Зберегти інтерактивний граф (HTML) і відкрити в браузері?", True):
+        return
+    folder = _ask_output_folder()
+    if folder is None:
+        return
+    try:
+        path, shown = osint.save_graph_html(G, os.path.join(folder, filename), title)
+    except Exception as e:
+        print(f"Не вдалося зберегти граф: {short_error(e)}")
+        return
+    note = f" (показано {shown} найзв'язаніших вузлів із {G.number_of_nodes()})" if shown < G.number_of_nodes() else ""
+    print(f"Граф збережено: {os.path.abspath(path)}{note}")
+    webbrowser.open(Path(os.path.abspath(path)).as_uri())
+
+
+def _osint_mentions(df_comm: pd.DataFrame, owner: str, stem: str):
+    import osint
+    G = osint.build_mention_graph(df_comm, owner)
+    s = osint.mention_summary(G)
+    if not s["edges"]:
+        print("\nУ коментарях ніхто нікого не відмічає через @ — граф порожній.")
+        return
+    print(f"\nГраф згадок: {s['nodes']} акаунтів, {s['edges']} зв'язків, {s['tags']} відміток.")
+    print("\nКого відмічають найчастіше:")
+    for i, (n, c) in enumerate(s["most_mentioned"], 1):
+        print(f"{i:>3}. @{n:<30} {c:>5}" + ("   ← власник" if n == owner.lower() else ""))
+    print("\nХто відмічає найбільше різних людей:")
+    for i, (n, distinct, total) in enumerate(s["top_taggers"], 1):
+        print(f"{i:>3}. @{n:<30} {distinct:>4} людей, {total} відміток"
+              + ("   ← власник" if n == owner.lower() else ""))
+    if s["communities"]:
+        print(f"\nГрупи, що відмічають одне одного: {len(s['communities'])}")
+        for i, c in enumerate(s["communities"][:5], 1):
+            print(f"{i:>3}. {len(c)} акаунтів: " + ", ".join(f"@{m}" for m in c[:6]) + (" …" if len(c) > 6 else ""))
+    if s["mutual"]:
+        print(f"\nВзаємні відмітки: {len(s['mutual'])} пар, напр. "
+              + ", ".join(f"@{a} ↔ @{b}" for a, b in s["mutual"][:4]))
+    sus = osint.suspicious_accounts(df_comm, G, owner)
+    if any(sus.values()):
+        print("\nПідозрілі ознаки:")
+        if sus["tag_farms"]:
+            print("  Відмічають 10+ різних людей: " + ", ".join(f"@{n} ({d})" for n, d, _ in sus["tag_farms"]))
+        for text, authors in sus["copy_paste"][:5]:
+            print(f"  Однаковий текст від {len(authors)} акаунтів «{_one_line(text, 60)}»: "
+                  + ", ".join(f"@{a}" for a in authors[:5]) + (" …" if len(authors) > 5 else ""))
+        if sus["digit_names"]:
+            names = sus["digit_names"]
+            print(f"  Нікнейми з 5+ цифр поспіль: {len(names)}, напр. " + ", ".join(f"@{a}" for a in names[:5]))
+    _offer_graph_html(G, f"mention_graph_{stem}.html", f"Граф згадок @{owner}: хто кого відмічає" if owner
+                      else "Граф згадок: хто кого відмічає")
+
+
+MAP_MAX_POSTS = 300  # скільки найновіших постів лематизувати для мапи «пости -> леми» (на мапі — 40)
+
+
+def _osint_keywords(df_posts: pd.DataFrame, df_comm: pd.DataFrame, owner: str, stem: str):
+    import osint
+    n_posts = 0 if df_posts is None else len(df_posts)
+    print("\nЛематизуємо описи й коментарі" + (f" {MAP_MAX_POSTS} найновіших постів…" if n_posts > MAP_MAX_POSTS
+                                             else "…"))
+    docs = osint.post_documents(df_posts, df_comm, max_posts=MAP_MAX_POSTS)
+    if not docs:
+        print("Немає текстів для мапи.")
+        return
+    keys = osint.key_lemmas_by_post(docs)
+    G = osint.build_keyword_graph(df_posts, keys)
+    rows = [{"post": n[5:], "date": d["label"] if d["label"] != n[5:] else "",
+             "key lemmas": ", ".join(w for w, _ in keys[n[5:]])}
+            for n, d in G.nodes(data=True) if n.startswith("post:")]
+    print("\nГоловні слова постів, TF-IDF:")
+    print_clean_table(pd.DataFrame(rows[:15]), max_col_width=80)
+    shared = sorted(((d["label"], d["posts"]) for n, d in G.nodes(data=True)
+                     if n.startswith("lemma:") and d["posts"] > 1), key=lambda x: (-x[1], x[0]))[:12]
+    if shared:
+        print("Теми, що повторюються в кількох постах: " + ", ".join(f"{w} ({c})" for w, c in shared))
+    _offer_graph_html(G, f"keyword_map_{stem}.html", f"Пости → ключові леми @{owner}" if owner
+                      else "Пости → ключові леми")
+
+
+def _osint_dossier(df_posts: pd.DataFrame, df_comm: pd.DataFrame, owner: str):
+    import osint
+    raw = input("Нікнейм, Enter = назад: ").strip()
+    if not raw:
+        return
+    u = raw.lstrip("@").lower()
+    d = osint.user_dossier(u, df_posts, df_comm)
+    print(f"\n=========== ДОСЬЄ @{u} ===========")
+    if d is None:
+        print("У цьому профілі цей акаунт не коментував і його ніхто не відмічав.")
+    else:
+        if d["comments"]:
+            print(f"Коментарів: {d['comments']} під {len(d['posts'])} із {d['posts_total']} постів · "
+                  f"місце за активністю: {d['rank']} із {d['commenters']} коментаторів")
+        else:
+            print("Сам цей акаунт не коментував, але його відмічали інші.")
+        if d["flags"]:
+            print("Ознаки бота: " + "; ".join(d["flags"]))
+        if d["posts"]:
+            print("\nПід якими постами:")
+            for p in d["posts"][:10]:
+                date = "" if p["date"] is None else p["date"].strftime("%d.%m.%Y")
+                print(f"  {p['shortcode']:<13} {date:<10} {p['comments']:>3} комент.  {_one_line(p['caption'], 50)}")
+            if len(d["posts"]) > 10:
+                print(f"  … ще {len(d['posts']) - 10}")
+        if d["mentions_made"]:
+            print("\nКого відмічає: " + ", ".join(f"@{m} ({c})" for m, c in d["mentions_made"]))
+        if d["mentioned_by"]:
+            print("Хто відмічає цей акаунт: " + ", ".join(f"@{m} ({c})" for m, c in d["mentioned_by"]))
+        if d["lemmas"]:
+            print("Найчастіші слова: " + ", ".join(f"{w} ({c})" for w, c in d["lemmas"]))
+        if d["samples"]:
+            print("\nПриклади коментарів:")
+            for t in d["samples"][:3]:
+                print(f"  «{_one_line(t, 150)}»")
+    if not database.is_postgres_available():
+        print("\nPostgreSQL офлайн — пошук цього акаунта в інших профілях бази недоступний.")
+        return
+    other = database.find_author_comments(u)
+    if owner and not other.empty:
+        other = other[other["profile"].astype(str).str.lower() != owner.lower()]
+    if other.empty:
+        print("\nВ інших профілях бази цей акаунт не коментував.")
+        return
+    per_profile = other.groupby(["platform", "profile"]).size().sort_values(ascending=False)
+    print(f"\nВ інших профілях: {len(other)} коментарів у {len(per_profile)} профілях:")
+    for (plat, prof), n in per_profile.head(10).items():
+        print(f"  @{prof:<30} {'Threads' if plat == 'threads' else 'Instagram':<10} {n:>4}")
+    if len(per_profile) > 10:
+        print(f"  … ще {len(per_profile) - 10} профілів")
+
+
+def _osint_overlap(df_posts: pd.DataFrame, df_comm: pd.DataFrame, owner: str):
+    import osint
+    pairs = osint.audience_overlap(df_comm, df_posts, owner)
+    if pairs.empty:
+        print("\nПостів зі спільною аудиторією немає.")
+    else:
+        print("\nПости зі спільними коментаторами:")
+        print_clean_table(pairs)
+    loyal = osint.loyal_commenters(df_comm, owner)
+    loyal = loyal[loyal["posts"] >= 2]
+    if not loyal.empty:
+        print("\nНайактивніші коментатори:")
+        print_clean_table(loyal)
+
+
+def run_osint_analysis(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataFrame):
+    """Етап 6: OSINT — граф згадок, смислова мапа «пости → леми», досьє, перетин аудиторії."""
+    try:
+        import osint  # noqa: F401  (networkx + pyvis)
+    except ImportError:
+        print("\nПотрібно встановити бібліотеки: pip install networkx pyvis")
+        return
+    if (df_comm is None or df_comm.empty) and (df_posts is None or df_posts.empty):
+        print("\nДаних немає. Спершу зберіть профіль.")
+        return
+    owner = _profile_owner(df_prof)
+    stem = re.sub(r"[^\w.-]", "", owner) or "profile"
+    while True:
+        print(f"\n--- OSINT-АНАЛІТИКА{' · @' + owner if owner else ''} ---")
+        print("1 - Граф згадок")
+        print("2 - Мапа тем постів")
+        print("3 - Досьє на користувача")
+        print("4 - Спільна аудиторія постів")
+        print("0 - Назад")
+        sub_choice = input("Ваш вибір (0-4): ").strip()
+        if sub_choice in ("0", ""):
+            return
+        if sub_choice == "1":
+            _osint_mentions(df_comm, owner, stem)
+        elif sub_choice == "2":
+            _osint_keywords(df_posts, df_comm, owner, stem)
+        elif sub_choice == "3":
+            _osint_dossier(df_posts, df_comm, owner)
+        elif sub_choice == "4":
+            _osint_overlap(df_posts, df_comm, owner)
+        else:
+            print("Оберіть число від 0 до 4.")
 
 
 def main():
@@ -1928,9 +2353,9 @@ def main():
     # Перевірка наявності підключення до Docker
     db_stats = database.get_db_stats()
     if db_stats["connected"]:
-        print(f"[БД] PostgreSQL у Docker підключено (порт 5433). Збережено: {db_stats['profiles']} проф., {db_stats['posts']} постів.")
+        print(f"База підключена: {db_stats['profiles']} профілів, {db_stats['posts']} постів.")
     else:
-        print("[БД] Docker офлайн — дані зберігаються в оперативній пам'яті (Pandas).")
+        print("База вимкнена, дані будуть лише в пам'яті.")
 
     # Ініціалізація сесії та перевірка збережених cookies
     get_instaloader_instance()
@@ -1938,18 +2363,18 @@ def main():
     df_prof, df_posts, df_comm = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
     while True:
-        auth_status = f"🟢 Авторизовано (@{CURRENT_SESSION['username']})" if CURRENT_SESSION.get("logged_in") else "⚪ Анонімно (без cookies)"
-        db_line = "🟢 PostgreSQL онлайн (порт 5433)" if database.is_postgres_available() else "🔴 PostgreSQL офлайн (не запущено — docker start instagram_postgres)"
+        auth_status = f"🟢 @{CURRENT_SESSION['username']}" if CURRENT_SESSION.get("logged_in") else "⚪ без входу"
+        db_line = "🟢 онлайн" if database.is_postgres_available() else "🔴 вимкнена"
         print("\nЯк почати роботу?")
-        print(f"Поточний статус Instagram: {auth_status}")
-        print(f"Статус БД: {db_line}")
-        print("1 - Ввести посилання на профіль Instagram або Threads (парсинг постів та коментарів)")
-        print("2 - Авторизація через cookies (sessionid) або файл сесії [перед збором даних]")
-        print("3 - Завантажити готові тестові дані (без очікування)")
-        print("4 - Пакетний режим: кілька акаунтів по черзі")
-        print("5 - Налаштування збору (ліміт коментарів, фото/відео)")
-        print("6 - Вхід у Threads (відкриє вікно браузера) [потрібен для повного збору Threads]")
-        print("7 - Відкрити профіль із бази PostgreSQL (без парсингу)")
+        print(f"Instagram: {auth_status}")
+        print(f"База: {db_line}")
+        print("1 - Зібрати профіль Instagram або Threads")
+        print("2 - Вхід в Instagram")
+        print("3 - Тестові дані")
+        print("4 - Пакетний режим")
+        print("5 - Налаштування збору")
+        print("6 - Вхід у Threads")
+        print("7 - Відкрити профіль із бази")
         start_choice = input("Ваш вибір (1-7): ").strip()
 
         if start_choice == "1":
@@ -1978,34 +2403,39 @@ def main():
         posts_len = len(df_posts) if df_posts is not None else 0
         comm_len = len(df_comm) if df_comm is not None else 0
 
-        auth_status = f"🟢 Авторизовано (@{CURRENT_SESSION['username']})" if CURRENT_SESSION.get("logged_in") else "⚪ Анонімно (без cookies)"
-        db_line = "🟢 PostgreSQL онлайн (порт 5433)" if database.is_postgres_available() else "🔴 PostgreSQL офлайн (не запущено — docker start instagram_postgres)"
+        auth_status = f"🟢 @{CURRENT_SESSION['username']}" if CURRENT_SESSION.get("logged_in") else "⚪ без входу"
+        db_line = "🟢 онлайн" if database.is_postgres_available() else "🔴 вимкнена"
         print("\n================ ГОЛОВНЕ МЕНЮ ================")
-        print(f"Статус Instagram: {auth_status}")
-        print(f"Статус БД: {db_line}")
-        print(f"У пам'яті: Профілів ({p_len}), Постів ({posts_len}), Коментарів ({comm_len})")
-        print("1 - Вивести таблицю з коментарями")
-        print("2 - Вивести таблицю з даними профілю та описом (біо)")
-        print("3 - Вивести таблицю з постами та описами постів")
-        print("4 - Вивести пости разом із їхніми коментарями")
-        print("5 - Експорт у файл (вибір формату та теки)")
-        print("6 - Зібрати інший профіль (з автоматичною перевіркою БД)")
-        print("7 - Імпортувати коментарі з файлу (CSV / Excel / JSON) без входу в акаунт")
-        print("8 - Авторизація через cookies (sessionid) або файл сесії [опціонально]")
-        print("9 - Пакетний режим: кілька акаунтів по черзі")
-        print("10 - Налаштування збору (ліміт коментарів, фото/відео)")
-        print("11 - Вхід у Threads (відкриє вікно браузера)")
-        print("12 - Лінгвістичний аналіз (леми, біграми, @згадки, хмара слів)")
-        print("13 - Пошук по коментарях (Okapi BM25)")
-        print("14 - Відкрити профіль із бази PostgreSQL")
+        print(f"Instagram: {auth_status} · База: {db_line}")
+        print(f"У пам'яті: {p_len} профілів, {posts_len} постів, {comm_len} коментарів")
+        print("1 - Коментарі")
+        print("2 - Профіль")
+        print("3 - Пости")
+        print("4 - Пости з коментарями")
+        print("5 - Експорт у файл")
+        print("6 - Зібрати інший профіль")
+        print("7 - Імпорт коментарів з файлу")
+        print("8 - Вхід в Instagram")
+        print("9 - Пакетний режим")
+        print("10 - Налаштування збору")
+        print("11 - Вхід у Threads")
+        print("12 - Аналіз тексту")
+        print("13 - Пошук по коментарях")
+        print("14 - Відкрити профіль із бази")
+        print("15 - OSINT-аналітика")
+        print("16 - Розіграш")
         print("0 - Вихід")
 
-        choice = input("Оберіть дію (0-14): ").strip()
+        choice = input("Оберіть дію (0-16): ").strip()
 
-        if choice == "12":
+        if choice == "15":
+            run_osint_analysis(df_prof, df_posts, df_comm)
+        elif choice == "16":
+            run_giveaway(df_prof, df_posts, df_comm)
+        elif choice == "12":
             run_linguistic_analysis(df_posts, df_comm)
         elif choice == "13":
-            run_bm25_search(df_comm)
+            run_bm25_search(df_prof, df_comm)
         elif choice == "14":
             new_p, new_ps, new_c = load_profile_from_db_cli()
             if not new_p.empty or not new_ps.empty:
@@ -2019,16 +2449,15 @@ def main():
         elif choice == "1":
             print("\n--- ТАБЛИЦЯ КОМЕНТАРІВ ---")
             if df_comm is None or df_comm.empty:
-                print("\n[Коментарів у пам'яті поки немає].")
+                print("\nКоментарів у пам'яті поки немає.")
                 if _is_threads_profile(df_prof):
-                    print("Для Threads відповіді збираються разом із постами: під цими постами відповідей немає "
-                          "або їх не вдалося отримати (без входу Threads віддає не все).\n")
+                    print("Під цими постами відповідей немає.\n")
                 elif CURRENT_SESSION.get("logged_in") and df_posts is not None and not df_posts.empty:
-                    ask_c = input("Бажаєте зараз завантажити коментарі для відкритих постів через підключену сесію? (y/n): ").strip().lower()
+                    ask_c = input("Завантажити коментарі зараз? y/n: ").strip().lower()
                     if ask_c in ("y", "yes", "так", "т", "1"):
                         df_comm = sync_comments_for_current_posts(df_posts, df_comm)
                 else:
-                    print("Для отримання коментарів авторизуйтесь через cookies (пункт 8) або імпортуйте їх з файлу (пункт 7).\n")
+                    print("Увійдіть в Instagram, пункт 8, або імпортуйте коментарі, пункт 7.\n")
             else:
                 print_clean_table(df_comm)
         elif choice == "2":
@@ -2049,7 +2478,7 @@ def main():
         elif choice == "8":
             success = login_via_cookie()
             if success and df_posts is not None and not df_posts.empty and not _is_threads_profile(df_prof):
-                ask_c = input(f"Бажаєте зараз завантажити коментарі для відкритого профілю ({len(df_posts)} постів)? (y/n): ").strip().lower()
+                ask_c = input("Завантажити коментарі зараз? y/n: ").strip().lower()
                 if ask_c in ("y", "yes", "так", "т", "1"):
                     df_comm = sync_comments_for_current_posts(df_posts, df_comm)
         elif choice == "0":

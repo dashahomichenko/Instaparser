@@ -17,3 +17,9 @@ batch_progress.json
 
 # Браузерний профіль Threads (містить вхід в акаунт!)
 threads_browser_profile/
+
+# Desktop app: saved UI state and exported reports
+gui_state.json
+exports/
+
+postgres_local/

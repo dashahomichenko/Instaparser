@@ -182,5 +182,157 @@ class ReviewFixesTests(unittest.TestCase):
         self.assertNotIn("у базі відсутній", out2)
 
 
+RATE_LIMIT_ERR = ('Query to https://i.instagram.com/api/v1/users/bbc_ua/usernameinfo/ responded with '
+                  '"401 Unauthorized": {"message":"Please wait a few minutes before you try again.",'
+                  '"require_login":true,"status":"fail"}')
+LOGIN_ERR = ('Query to https://i.instagram.com/api/v1/accounts/current_user/ responded with '
+             '"403 Forbidden": {"message":"login_required","logout_reason":2,"status":"fail"}')
+CHECKPOINT_ERR = ('Query to https://i.instagram.com/api/v1/feed/user/1/ responded with "400 Bad Request": '
+                  '{"message":"challenge_required","status":"fail"}')
+
+
+def _fake_loader(get_iphone_json):
+    loader = mock.Mock()
+    loader.context.is_logged_in = True
+    loader.context.get_iphone_json.side_effect = get_iphone_json
+    return loader
+
+
+class InstagramBlockTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(main.CURRENT_SESSION, {"logged_in": True, "username": "tester", "last_block": None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_classify_instagram_error(self):
+        self.assertEqual(main.classify_instagram_error(RATE_LIMIT_ERR), "rate_limit")
+        self.assertEqual(main.classify_instagram_error("429 Too Many Requests when accessing ..."), "rate_limit")
+        self.assertEqual(main.classify_instagram_error(LOGIN_ERR), "login")
+        self.assertEqual(main.classify_instagram_error(CHECKPOINT_ERR), "checkpoint")
+        self.assertIsNone(main.classify_instagram_error("Profile irina_honcharuk does not exist."))
+        self.assertIsNone(main.classify_instagram_error("HTTPSConnectionPool: Read timed out."))
+
+    def test_blocked_session_skips_web_fallback_and_shows_real_error(self):
+        import contextlib
+        import io
+        import instaloader
+        loader = _fake_loader(instaloader.exceptions.AbortDownloadException(RATE_LIMIT_ERR))
+        buf = io.StringIO()
+        with mock.patch.object(main, "get_instaloader_instance", return_value=loader), \
+             mock.patch.object(database, "is_postgres_available", return_value=True), \
+             mock.patch.object(database, "fetch_profile_from_db", return_value=(pd.DataFrame(), pd.DataFrame(), pd.DataFrame())), \
+             mock.patch.object(database, "save_to_postgres", return_value=(True, "")), \
+             mock.patch.object(instaloader.Profile, "from_username", side_effect=AssertionError("web fallback must not run")), \
+             contextlib.redirect_stdout(buf):
+            _, posts, _ = main.get_or_sync_profile("bbc_ua")
+        out = buf.getvalue()
+        self.assertTrue(posts.empty)
+        self.assertEqual(main.CURRENT_SESSION["last_block"][0], "rate_limit")
+        self.assertIn("Please wait a few minutes", out)
+        self.assertIn("@tester", out)
+
+    def test_other_mobile_error_is_printed_before_web_fallback(self):
+        import contextlib
+        import io
+        import instaloader
+        loader = _fake_loader(instaloader.exceptions.ConnectionException("Read timed out"))
+        buf = io.StringIO()
+        with mock.patch.object(main, "get_instaloader_instance", return_value=loader), \
+             mock.patch.object(database, "is_postgres_available", return_value=True), \
+             mock.patch.object(database, "fetch_profile_from_db", return_value=(pd.DataFrame(), pd.DataFrame(), pd.DataFrame())), \
+             mock.patch.object(database, "save_to_postgres", return_value=(True, "")), \
+             mock.patch.object(instaloader.Profile, "from_username",
+                               side_effect=instaloader.exceptions.ProfileNotExistsException("Profile x does not exist.")) as web, \
+             contextlib.redirect_stdout(buf):
+            main.get_or_sync_profile("some_user")
+        self.assertEqual(web.call_count, 1)
+        self.assertIn("Мобільний API не відповів: Read timed out", buf.getvalue())
+        self.assertIsNone(main.CURRENT_SESSION["last_block"])
+
+    def test_probe_instagram_session(self):
+        ok = _fake_loader(lambda *a: {"status": "ok", "user": {"username": "tester"}})
+        self.assertEqual(main.probe_instagram_session(ok), ("tester", None, ""))
+        self.assertEqual(main.check_login_via_api(ok), "tester")
+
+        bad = _fake_loader(RuntimeError(LOGIN_ERR))
+        name, block, detail = main.probe_instagram_session(bad)
+        self.assertIsNone(name)
+        self.assertEqual(block, "login")
+        self.assertIn("login_required", detail)
+
+    def _run_batch(self, answers, collect, tmp):
+        import contextlib
+        import io
+        prog_file = os.path.join(tmp, "batch_progress.json")
+        answers = iter(answers)
+        buf = io.StringIO()
+        with mock.patch.object(main, "BATCH_PROGRESS_FILE", prog_file), \
+             mock.patch("builtins.input", side_effect=lambda *a: next(answers)), \
+             mock.patch.object(main, "configure_collection_settings"), \
+             mock.patch.object(database, "is_postgres_available", return_value=True), \
+             mock.patch.object(main.time, "sleep"), \
+             mock.patch.object(main, "collect_profile", side_effect=collect) as collect_mock, \
+             contextlib.redirect_stdout(buf):
+            main.run_batch_mode()
+        return collect_mock, buf.getvalue()
+
+    def test_batch_stops_instagram_after_consecutive_blocks(self):
+        def blocked(*_a, **_k):
+            main.CURRENT_SESSION["last_block"] = ("rate_limit", RATE_LIMIT_ERR)
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+        urls = ", ".join(f"https://www.instagram.com/acc{i}" for i in range(1, 5))
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(main, "check_instagram_before_batch", return_value=True):
+            collect_mock, out = self._run_batch([urls, "", "0"], blocked, tmp)
+        self.assertEqual(collect_mock.call_count, main.BATCH_MAX_CONSECUTIVE_BLOCKS)
+        self.assertIn("Не оброблено через блокування Instagram: @acc3, @acc4", out)
+        self.assertIn("Успішно в цьому запуску: 0/4", out)
+        self.assertIn("через кілька годин", out)
+
+    def test_batch_not_started_when_session_rejected(self):
+        loader = _fake_loader(RuntimeError(LOGIN_ERR))
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(main, "get_instaloader_instance", return_value=loader):
+            collect_mock, out = self._run_batch(["https://www.instagram.com/acc1", "", "0", ""],
+                                                AssertionError("must not scrape"), tmp)
+        self.assertEqual(collect_mock.call_count, 0)
+        self.assertIn("login_required", out)
+        self.assertIn("Пакет не запущено", out)
+
+    def test_new_sessionid_replaces_old_session_completely(self):
+        import instaloader
+        loader = instaloader.Instaloader(quiet=True)
+        jar = loader.context._session.cookies
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = os.path.join(tmp, "session.json")
+            with open(cache, "w", encoding="utf-8") as f:
+                json.dump({"username": "tester", "cookies": {"sessionid": "1%3AOLD", "ds_user_id": "1", "mid": "DEVICE"}}, f)
+            with mock.patch.object(main, "SESSION_CACHE_FILE", cache):
+                main.load_cached_session(loader)
+        self.assertEqual([c.value for c in jar if c.name == "sessionid"], ["1%3AOLD"])
+
+        # Instaloader запам'ятовує токен старої сесії з відповіді Instagram
+        loader.context.iphone_headers["authorization"] = "Bearer IGT:2:OLD"
+        main.reset_instagram_auth(loader)
+        jar.set("sessionid", "1%3ANEW", domain=".instagram.com", path="/")
+
+        self.assertEqual([c.value for c in jar if c.name == "sessionid"], ["1%3ANEW"])
+        self.assertEqual(jar.get_dict().get("mid"), "DEVICE")
+        self.assertNotIn("authorization", loader.context.iphone_headers)
+
+    def test_rate_controller_announces_long_waits(self):
+        import contextlib
+        import io
+        controller = main.VisibleRateController(mock.Mock())
+        buf = io.StringIO()
+        with mock.patch.object(main.time, "sleep") as sleep, contextlib.redirect_stdout(buf):
+            controller.sleep(5)
+            self.assertEqual(buf.getvalue(), "")
+            controller.sleep(600)
+        self.assertIn("Чекаємо 10 хв 0 с", buf.getvalue())
+        self.assertEqual(sleep.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

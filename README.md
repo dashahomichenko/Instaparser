@@ -51,7 +51,21 @@ Note: Running the database is optional. If Docker is not installed or the contai
 
 3. How to Start the App
 
-Navigate to your project folder in the terminal and run the script:
+Desktop app:
+
+py -3.12 app.py
+
+It opens in its own window. To use it in a browser tab instead, run py -3.12 app.py --browser and open http://localhost:8080.
+The database status in the bottom left corner is a button while the database is offline: it starts Docker Desktop and the
+container (creating it the first time, so step 2 above is optional), then saves what was collected while offline.
+Without Docker (Windows), it offers to download PostgreSQL (about 24 MB) into postgres_local/ and runs it from there;
+the app starts it again on later launches. That database is separate from the Docker one.
+Screens: Home (scraping and the Giveaway picker), Profiles, profile pages (posts with comments, export, comment import),
+Batch Mode (queue with per-account export, resumes where it stopped), Text Analysis, BM25 Search and Sign in.
+Sign in opens a browser window for Instagram + Threads, or takes an Instagram sessionid; sessions saved by the
+console app are picked up too. Mention Graph and the Database page are still "coming soon".
+
+Console app:
 
 py -3.12 main.py
 

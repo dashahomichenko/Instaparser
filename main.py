@@ -5,7 +5,7 @@ import json
 import time
 import random
 import getpass
-from datetime import datetime
+from datetime import datetime, timedelta
 import pandas as pd
 import instaloader
 from docx import Document
@@ -36,7 +36,9 @@ CURRENT_SESSION = {
     "auth_attempted": False,
     "comments_blocked": False,
     "username": None,
-    "loader": None
+    "loader": None,
+    # (категорія, текст відповіді Instagram) останнього блокування під час збору Instagram, або None
+    "last_block": None
 }
 
 
@@ -45,6 +47,8 @@ LARGE_DOWNLOAD_THRESHOLD = 1000
 # Довга пауза кожні N оброблених постів, щоб Instagram не обривав з'єднання
 BATCH_PAUSE_EVERY = 200
 BATCH_PAUSE_SECONDS = (12, 25)
+# Після скількох акаунтів поспіль, заблокованих лімітом Instagram, пакет припиняє збір з Instagram
+BATCH_MAX_CONSECUTIVE_BLOCKS = 2
 
 # Скільки коментарів максимум збирати під одним постом (менше = швидше)
 MAX_COMMENTS_PER_POST = 50
@@ -164,19 +168,88 @@ def confirm_large_download(requested: int | None, available: int) -> int | None:
             print("[Помилка] Введіть додатне ціле число.")
 
 
+def classify_instagram_error(err) -> str | None:
+    """
+    Визначає, чи помилка означає, що Instagram відмовляє цій сесії:
+    'checkpoint' — треба підтвердити вхід у застосунку/браузері;
+    'rate_limit' — тимчасове блокування за кількістю запитів (допомагає лише очікування);
+    'login' — сесія (sessionid) більше не дійсна;
+    None — інша помилка (мережа, профіль не знайдено тощо).
+    """
+    low = str(err).lower()
+    if "checkpoint_required" in low or "challenge_required" in low:
+        return "checkpoint"
+    # Instagram часто відповідає 401 "Please wait a few minutes" разом із "require_login": true,
+    # тому ліміт перевіряємо раніше за ознаки недійсної сесії
+    if any(k in low for k in ("wait a few minutes", "too many requests", "feedback_required")):
+        return "rate_limit"
+    if "login_required" in low or "require_login" in low:
+        return "login"
+    if "401 unauthorized" in low or "403 forbidden" in low:
+        return "rate_limit"
+    return None
+
+
+def short_error(err, limit: int = 220) -> str:
+    """Стискає текст помилки в один рядок, щоб показати користувачу справжню відповідь Instagram."""
+    text = re.sub(r"\s+", " ", str(err)).strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def print_instagram_block(category: str, detail: str):
+    """Пояснює, чому Instagram відмовив, і що з цим робити."""
+    name = CURRENT_SESSION.get("username") or ""
+    if CURRENT_SESSION.get("logged_in"):
+        # Сесія з кукі без підтвердженого нікнейму зберігається як "невідомий ..." — не показуємо це як @нікнейм
+        who = f"акаунта @{name}" if name and not name.startswith("невідомий") else "вашого акаунта"
+    else:
+        who = "вашої IP-адреси (без входу в акаунт)"
+    if category == "checkpoint":
+        print(f"\n[Сесія] Instagram вимагає підтвердити вхід для {who}. "
+              "Відкрийте Instagram у браузері або застосунку, підтвердьте, що це ви, і повторіть збір.")
+    elif category == "login":
+        print(f"\n[Сесія] Instagram більше не приймає збережену сесію {who}. "
+              "Увійдіть в Instagram у браузері, скопіюйте новий sessionid і введіть його через пункт меню "
+              "«Авторизація через cookies (sessionid)».")
+    else:
+        print(f"\n[Ліміт Instagram] Instagram тимчасово блокує запити з {who}. "
+              "Зачекайте кілька годин і не запускайте збір у цей час: кожна нова спроба подовжує блокування.")
+    print(f"  Відповідь Instagram: {detail}")
+
+
 def iphone_json_with_retry(L, path: str, params: dict, attempts: int = 6):
     """Запит до мобільного API з повторами та зростаючою паузою при тайм-аутах / тимчасових помилках."""
     for i in range(attempts):
         try:
             return L.context.get_iphone_json(path, params)
         except Exception as e:
-            msg = str(e).lower()
-            if i == attempts - 1 or "login" in msg and "required" in msg:
+            # Недійсна сесія чи checkpoint не минають від очікування — одразу передаємо помилку далі
+            if i == attempts - 1 or classify_instagram_error(e) in ("login", "checkpoint"):
                 raise
             wait = min(30 * (2 ** i), 600)
             sys.stdout.write("\n")
             print(f"[Мережа] Помилка запиту ({type(e).__name__}). Повтор {i + 1}/{attempts - 1} через {wait} с...")
             time.sleep(wait)
+
+
+AUTH_COOKIE_NAMES = ("sessionid", "ds_user_id", "csrftoken", "rur", "shbid", "shbts")
+
+
+def reset_instagram_auth(L: instaloader.Instaloader):
+    """
+    Прибирає залишки попередньої сесії перед входом з новим sessionid або файлом сесії:
+    старі кукі (крім ідентифікаторів пристрою) і токен мобільного API. Instaloader запам'ятовує
+    токен з відповідей Instagram (ig-set-authorization) і надсилає його замість кукі,
+    тож без скидання новий sessionid у вже запущеній програмі просто ігнорувався б.
+    """
+    jar = L.context._session.cookies
+    # Не пов'язані з входом кукі (ідентифікатори пристрою тощо) лишаємо, але лише в одному екземплярі:
+    # анонімна сесія Instaloader створює порожні кукі без домену, які дублювали б нові
+    keep = {c.name: c.value for c in jar if c.value and c.name not in AUTH_COOKIE_NAMES}
+    jar.clear()
+    for k, v in keep.items():
+        jar.set(k, v, domain=".instagram.com", path="/")
+    L.context.iphone_headers = instaloader.instaloadercontext.default_iphone_headers()
 
 
 def load_cached_session(L: instaloader.Instaloader) -> bool:
@@ -187,8 +260,10 @@ def load_cached_session(L: instaloader.Instaloader) -> bool:
         with open(SESSION_CACHE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         cookies = data.get("cookies", {})
+        reset_instagram_auth(L)
         for k, v in cookies.items():
-            L.context._session.cookies[k] = v
+            # Лише з доменом .instagram.com: кука без домену лишилася б поруч із новою після
+            # повторного входу, і Instagram отримував би старий і новий sessionid одночасно
             L.context._session.cookies.set(k, v, domain=".instagram.com", path="/")
         username = data.get("username")
         if username:
@@ -226,17 +301,21 @@ def save_cached_session(L: instaloader.Instaloader, username: str | None = ""):
         pass
 
 
-class FastRateController(instaloader.RateController):
+class VisibleRateController(instaloader.RateController):
     """
-    Стандартний RateController Instaloader дозволяє лише ~200 запитів 'iphone' за 30 хвилин
-    і мовчки засинає на десятки хвилин, щойно ліміт вичерпано. Наші власні паузи (BATCH_PAUSE_*),
-    повтори та обробка 429 уже захищають від блокувань, тож внутрішнє очікування для мобільного API вимикаємо.
+    Стандартний ліміт Instaloader: до ~200 запитів до мобільного API за 30 хвилин.
+    Без нього Instagram швидко блокує сесію ("Please wait a few minutes"), і пакетний збір падає
+    на всіх акаунтах поспіль. Instaloader працює в тихому режимі (quiet=True), тому очікування
+    показуємо самі — щоб програма не виглядала зависла.
     """
 
-    def query_waittime(self, query_type, current_time, untracked_queries=False):
-        if query_type == "iphone":
-            return 0.0
-        return super().query_waittime(query_type, current_time, untracked_queries)
+    def sleep(self, secs: float):
+        if secs > 15:
+            until = datetime.now() + timedelta(seconds=secs)
+            sys.stdout.write("\n")
+            print(f"[Ліміт запитів] Забагато запитів до Instagram за останні 30 хв. "
+                  f"Чекаємо {format_duration(secs)} (до {until:%H:%M}), щоб сесію не заблокували...")
+        super().sleep(secs)
 
 
 def get_instaloader_instance() -> instaloader.Instaloader:
@@ -249,7 +328,7 @@ def get_instaloader_instance() -> instaloader.Instaloader:
             save_metadata=False,
             quiet=True,
             max_connection_attempts=1,
-            rate_controller=lambda ctx: FastRateController(ctx)
+            rate_controller=lambda ctx: VisibleRateController(ctx)
         )
         loader.context.max_connection_attempts = 1
         # Короткий тайм-аут (за замовчуванням 300 с): повтори робить iphone_json_with_retry
@@ -273,19 +352,27 @@ def shortcode_to_mediaid(code: str) -> int:
     return media_id
 
 
+def probe_instagram_session(L: instaloader.Instaloader) -> tuple[str | None, str | None, str]:
+    """
+    Одним запитом до мобільного REST API перевіряє, чи Instagram зараз приймає сесію.
+    Повертає (нікнейм, категорія_блокування, текст_помилки); нікнейм не None — сесія робоча.
+    """
+    try:
+        res = L.context.get_iphone_json("api/v1/accounts/current_user/?edit=true", {})
+    except Exception as e:
+        return None, classify_instagram_error(e), short_error(e)
+    username = (res.get("user") or {}).get("username") if res.get("status") == "ok" else None
+    if username:
+        return username, None, ""
+    return None, None, f"неочікувана відповідь Instagram: {short_error(res)}"
+
+
 def check_login_via_api(L: instaloader.Instaloader) -> str | None:
     """
     Перевіряє валідність сесії та повертає нікнейм користувача через мобільний REST API Instagram.
     Повністю позбавлений застарілих GraphQL-запитів, тому не викликає помилок JSONDecodeError.
     """
-    try:
-        res = L.context.get_iphone_json("api/v1/accounts/current_user/?edit=true", {})
-        if res.get("status") == "ok":
-            user = res.get("user", {})
-            return user.get("username")
-    except Exception:
-        pass
-    return None
+    return probe_instagram_session(L)[0]
 
 
 def login_via_cookie() -> bool:
@@ -347,6 +434,7 @@ def login_via_cookie() -> bool:
             return False
 
         try:
+            reset_instagram_auth(L)
             # Встановлюємо sessionid
             L.context._session.cookies.set("sessionid", session_id, domain=".instagram.com", path="/")
 
@@ -368,7 +456,7 @@ def login_via_cookie() -> bool:
                     L.context._session.cookies.set(k, v, domain=".instagram.com", path="/")
 
             # Перевіряємо валідність сесії через надійний REST API
-            username = check_login_via_api(L)
+            username, block, detail = probe_instagram_session(L)
             if username:
                 L.context.username = username
                 CURRENT_SESSION["logged_in"] = True
@@ -383,8 +471,12 @@ def login_via_cookie() -> bool:
                 CURRENT_SESSION["logged_in"] = True
                 CURRENT_SESSION["username"] = display_name
                 save_cached_session(L, None)
-                print(f"[Увага] Кукі встановлено, але перевірити сесію через API не вдалося ({display_name}).")
-                print("  Якщо збір коментарів не працює — оновіть sessionid.\n")
+                print(f"[Увага] Кукі встановлено, але Instagram не підтвердив сесію ({display_name}).")
+                if block:
+                    print_instagram_block(block, detail)
+                else:
+                    print(f"  Відповідь Instagram: {detail}")
+                print("  Якщо збір не працює — увійдіть в Instagram у браузері заново і введіть новий sessionid.\n")
                 return True
         except Exception as e:
             print(f"[Помилка підключення sessionid]: {e}\n")
@@ -394,6 +486,7 @@ def login_via_cookie() -> bool:
         username = input("Введіть нікнейм профілю для сесії: ").strip()
         filename = input("Введіть шлях до файлу сесії (наприклад session-username): ").strip().strip('"')
         try:
+            reset_instagram_auth(L)
             if filename and os.path.exists(filename):
                 L.load_session_from_file(username, filename)
             else:
@@ -779,6 +872,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
     """
     t_start = time.time()
     report_progress = progress_cb or render_progress_bar
+    CURRENT_SESSION["last_block"] = None
     username = get_username(url)
     if not username:
         print("[Помилка] Не вдалося визначити нікнейм. Введіть нікнейм або посилання на профіль (не на пост).")
@@ -990,12 +1084,18 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
                             break
 
                     mobile_synced = True
-            except Exception:
+            except Exception as mobile_err:
                 # Якщо мобільний API вже віддав дані — не дублюємо їх резервним методом,
                 # а передаємо помилку нижче (там збережеться зібране та буде офлайн-режим)
                 if mobile_started:
                     raise
+                # Instagram відмовляє самій сесії: резервний веб-метод отримає таку саму відмову
+                # (і часто плутано повідомляє "Profile ... does not exist"), тож не робимо зайвих запитів
+                if classify_instagram_error(mobile_err):
+                    raise
                 mobile_synced = False
+                print(f"\n[Instagram API] Мобільний API не відповів: {short_error(mobile_err)}")
+                print("[Instagram API] Пробуємо резервний веб-метод...")
 
         # 2. Якщо мобільний API не був використаний (анонімний режим без cookies) — резервний Instaloader Profile
         if not mobile_synced:
@@ -1098,11 +1198,10 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
     except Exception as e:
         sys.stdout.write("\n")
         sys.stdout.flush()
-        err_msg = str(e)
-        if "429" in err_msg or "too many requests" in err_msg.lower():
-            print("\n[Ліміт Instagram] Instagram тимчасово обмежив частоту запитів (код 429).")
-        elif "401" in err_msg or "wait a few minutes" in err_msg.lower():
-            print("\n[Ліміт Instagram] Instagram попросив зробити паузу перед повторними запитами.")
+        block = classify_instagram_error(e)
+        if block:
+            CURRENT_SESSION["last_block"] = (block, short_error(e))
+            print_instagram_block(block, short_error(e))
         else:
             print(f"\n[Увага] Не вдалося перевірити онлайн-оновлення в Instagram: {e}")
 
@@ -1531,6 +1630,28 @@ def split_account_tokens(raw: str) -> list[str]:
     return tokens
 
 
+def check_instagram_before_batch() -> bool:
+    """
+    Перед пакетним збором одним запитом перевіряє, чи Instagram зараз приймає сесію.
+    Інакше пакет довго стукатиме в заблокований акаунт, лише подовжуючи блокування.
+    Повертає False, якщо користувач вирішив пакет не запускати.
+    """
+    L = get_instaloader_instance()
+    if not (CURRENT_SESSION.get("logged_in") or L.context.is_logged_in):
+        print("[Сесія] Ви не авторизовані в Instagram: без cookies Instagram віддає мало даних і швидко блокує запити.")
+        return True
+    print("[Сесія] Перевіряємо, чи Instagram приймає вашу сесію...")
+    username, block, detail = probe_instagram_session(L)
+    if username:
+        print(f"[Сесія] Сесія Instagram @{username} працює.")
+        return True
+    if block:
+        print_instagram_block(block, detail)
+    else:
+        print(f"[Сесія] Не вдалося перевірити сесію Instagram: {detail}")
+    return _ask_yes_no("Все одно запустити пакет?", False)
+
+
 def run_batch_mode():
     """
     Пакетний режим: список акаунтів обробляється по черзі без запитань,
@@ -1597,15 +1718,37 @@ def run_batch_mode():
     print(f"\n[Пакет] Акаунтів у черзі: {len(todo)}")
     if not database.is_postgres_available():
         print("[БД] УВАГА: PostgreSQL не запущено (порт 5433 недоступний)! Миттєвий експорт із бази та збереження в БД зараз не працюють — запустіть Docker (docker start instagram_postgres).")
+
+    def _may_export_from_db(acc):
+        return fmt in ("1", "2", "3") and _key(acc) in done
+
+    # (категорія, текст відповіді Instagram), коли збір з Instagram у цьому пакеті зупинено через блокування
+    instagram_stop = None
+
+    def _skipped_by_block(acc):
+        return instagram_stop is not None and acc[0] == "instagram" and not _may_export_from_db(acc)
+
+    if any(a[0] == "instagram" and not _may_export_from_db(a) for a in todo):
+        if not check_instagram_before_batch():
+            print("[Пакет] Пакет не запущено.")
+            return
+
     AUTO_CONFIRM_LARGE = True
     failed = []
+    succeeded = []
+    blocked_skipped = []
+    consecutive_blocks = 0
     started = time.time()
     try:
         for n, acc in enumerate(todo, start=1):
             u = _name(acc)
+            if _skipped_by_block(acc):
+                blocked_skipped.append(u)
+                continue
             print(f"\n=========== [{n}/{len(todo)}] {u} ===========")
             t0 = time.time()
             exported_from_db = False
+            CURRENT_SESSION["last_block"] = None
             try:
                 # Якщо профіль уже зібраний раніше (наприклад, у іншому форматі) і є в PostgreSQL —
                 # експортуємо новий формат миттєво з БД без повторного парсингу й очікувань
@@ -1621,6 +1764,7 @@ def run_batch_mode():
                         fmt_done.add(_key(acc))
                         _persist_progress()
                         exported_from_db = True
+                        succeeded.append(u)
                         print(f"[Пакет] {u} експортовано з БД за {format_duration(time.time() - t0)}: "
                               f"постів {len(db_ps)}, коментарів {0 if db_c is None else len(db_c)}")
                     elif not database.is_postgres_available():
@@ -1635,6 +1779,7 @@ def run_batch_mode():
                     done.add(_key(acc))
                     fmt_done.add(_key(acc))
                     _persist_progress()
+                    succeeded.append(u)
                     print(f"[Пакет] {u} готово за {format_duration(time.time() - t0)}: "
                           f"постів {len(df_ps)}, коментарів {0 if df_c is None else len(df_c)}")
             except KeyboardInterrupt:
@@ -1642,7 +1787,24 @@ def run_batch_mode():
             except Exception as e:
                 failed.append(u)
                 print(f"[Пакет] {u} пропущено через помилку: {e}")
-            if n < len(todo) and not exported_from_db:
+
+            if acc[0] == "instagram" and not exported_from_db:
+                block = CURRENT_SESSION.get("last_block")
+                if not block:
+                    consecutive_blocks = 0
+                else:
+                    consecutive_blocks += 1
+                    if block[0] in ("login", "checkpoint"):
+                        # Недійсна сесія чи checkpoint самі не минуть — далі пробувати марно
+                        instagram_stop = block
+                        print("\n[Пакет] Без робочої сесії Instagram решту Instagram-акаунтів пропускаємо.")
+                    elif consecutive_blocks >= BATCH_MAX_CONSECUTIVE_BLOCKS:
+                        instagram_stop = block
+                        print(f"\n[Пакет] Instagram заблокував запити для {consecutive_blocks} акаунтів поспіль. "
+                              "Зупиняємо збір з Instagram, щоб не подовжувати блокування.")
+
+            more_work = any(not _skipped_by_block(a) for a in todo[n:])
+            if more_work and not exported_from_db:
                 pause = random.randint(15, 30)
                 print(f"[Пауза] Між акаунтами {pause} с...")
                 time.sleep(pause)
@@ -1651,9 +1813,19 @@ def run_batch_mode():
     finally:
         AUTO_CONFIRM_LARGE = False
 
-    print(f"\n[Пакет] Завершено за {format_duration(time.time() - started)}. Успішно: {len(fmt_done & {_key(a) for a in accounts})}/{len(accounts)}.")
+    print(f"\n[Пакет] Завершено за {format_duration(time.time() - started)}. Успішно в цьому запуску: {len(succeeded)}/{len(todo)}.")
+    if len(todo) < len(accounts):
+        print(f"[Пакет] Ще {len(accounts) - len(todo)} акаунтів експортовано в цей формат раніше — їх пропущено.")
     if failed:
-        print(f"[Пакет] З помилкою: {', '.join(failed)} — запустіть пакет ще раз, щоб повторити лише їх.")
+        print(f"[Пакет] З помилкою: {', '.join(failed)} — під час наступного запуску пакет повторить лише їх.")
+    if blocked_skipped:
+        print(f"[Пакет] Не оброблено через блокування Instagram: {', '.join(blocked_skipped)}.")
+    if instagram_stop:
+        when = {
+            "login": "після того, як введете новий sessionid",
+            "checkpoint": "після того, як підтвердите вхід в Instagram",
+        }.get(instagram_stop[0], "через кілька годин")
+        print(f"[Пакет] Запустіть пакет повторно {when} — він продовжить з необроблених акаунтів.")
 
 
 def load_profile_from_db_cli():

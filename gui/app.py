@@ -4,8 +4,8 @@ import argparse
 from nicegui import app, ui
 
 # importing the page modules registers their @ui.page routes
-from gui import (analysis, batch, database_page, home, mentions, profile_detail, profiles, search,  # noqa: F401
-                 settings, signin)
+from gui import (analysis, audience, batch, database_page, home, mentions, profile_detail, profiles,  # noqa: F401
+                 search, settings, signin)
 from gui import service
 
 

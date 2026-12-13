@@ -788,10 +788,12 @@ def _comments_for_post(platform: str | None, shortcode: str) -> tuple[str | None
 
 
 def giveaway(url: str, required_word: str, min_tags: int, one_per_user: bool, filter_bots,
-             exclude: list[str] | None = None, fetch_limit: int = 1000, must_follow: str | None = None) -> dict:
+             exclude: list[str] | None = None, fetch_limit: int = 1000, must_follow: str | None = None,
+             count: int = 1, seed: str = "") -> dict:
     """
     filter_bots: True/False or a list of bot checks (keys of giveaway.BOT_CHECKS).
-    must_follow: the winner has to follow this account ('' = the post's owner, None = no check).
+    must_follow: every winner has to follow this account ('' = the post's owner, None = no check).
+    count: how many different winners. The same seed and entries always give the same winners.
     """
     platform, shortcode = analytics.parse_post_url(url)
     if not shortcode:
@@ -819,20 +821,29 @@ def giveaway(url: str, required_word: str, min_tags: int, one_per_user: bool, fi
     bots = Counter()
     pool, rejected = giveaway_core.screen_comments(comments, required_word, int(min_tags or 0), one_per_user,
                                                    filter_bots, bot_details=bots)
-    seed = datetime.now().strftime("%Y-%m-%d-%H%M%S")
-    excluded = set(exclude or [])
-    winner = analytics.draw_winner(pool, seed, excluded)
-    not_following = []
-    while winner and must_follow and not follows_account(winner["author"], must_follow):
-        not_following.append(winner["author"])  # drawn, but does not follow: draw the next one
-        excluded.add(winner["author"])
-        winner = None if len(not_following) >= MAX_FOLLOW_CHECKS else analytics.draw_winner(pool, seed, excluded)
-    if winner:
+    seed = (seed or "").strip() or datetime.now().strftime("%Y-%m-%d-%H%M%S")
+    # every entered person once, in a random order fixed by the seed; winners are taken from the front
+    order = giveaway_core.draw_winners(pool, seed, count=len(pool), exclude=set(exclude or []))
+    winners, not_following = [], []
+    for entry in order:
+        if len(winners) >= max(1, int(count or 1)):
+            break
+        if must_follow and not follows_account(entry["author"], must_follow):
+            not_following.append(entry["author"])  # drawn, but does not follow: take the next one
+            if len(not_following) >= MAX_FOLLOW_CHECKS:
+                break
+            continue
+        winners.append(entry)
+    if winners:
         add_recent("giveaway", f"Giveaway {shortcode}", "positive", "DONE")
-    return {"winner": winner, "entries": len(pool), "comments": len(comments), "seed": seed,
-            "shortcode": shortcode, "platform": platform, "source": source,
-            "rejected": dict(rejected), "bots": dict(bots), "must_follow": must_follow or "",
-            "not_following": not_following}
+    if filter_bots is True:
+        filter_bots = list(giveaway_core.DEFAULT_BOT_CHECKS)
+    return {"winner": winners[0] if winners else None, "winners": winners, "entries": len(pool),
+            "comments": len(comments), "seed": seed, "shortcode": shortcode, "platform": platform,
+            "source": source, "rejected": dict(rejected), "bots": dict(bots), "must_follow": must_follow or "",
+            "not_following": not_following, "pool": pool,
+            "rules": {"word": required_word, "min_tags": int(min_tags or 0), "one_per_user": bool(one_per_user),
+                      "bots": list(filter_bots or [])}}
 
 
 # ---------------------------------------------------------------- misc
@@ -1496,7 +1507,12 @@ def mention_graph(platform: str, username: str) -> dict:
     nodes = {n: {"mentioned": int(G.in_degree(n, weight="weight")), "mentions": int(G.out_degree(n, weight="weight")),
                  "partner": pairs[n].most_common(1)[0][0] if pairs[n] else ""} for n in G}
     result = {"owner": username.lower(), "comments": 0 if comm is None else len(comm), "nodes": nodes,
-              "edges": edges, "counts": {k: sum(1 for e in edges if e[2] >= k) for k in (1, 2, 5)}}
+              "edges": edges, "counts": {k: sum(1 for e in edges if e[2] >= k) for k in (1, 2, 5)},
+              "groups": [], "mutual": []}
+    if edges:
+        summary = osint.mention_summary(G)
+        result["groups"] = summary["communities"]  # accounts that mostly tag each other, 3+ people
+        result["mutual"] = summary["mutual"]  # pairs who tag each other both ways
     _mention_cache.clear()  # one profile at a time: big profiles have many links
     _mention_cache[cache_key] = result
     return result
@@ -1523,5 +1539,106 @@ def save_png(data_url: str, path: str) -> str:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "wb") as f:
         f.write(base64.b64decode(data))
+    add_recent("file", os.path.basename(path), "neutral", "FILE", path)
+    return os.path.abspath(path)
+
+
+# ---------------------------------------------------------------- audience page: suspicious accounts, overlap, dossier
+_audience_cache: dict[tuple, dict] = {}
+_topics_cache: dict[tuple, list] = {}
+TOPIC_POSTS = 40  # newest posts shown in "Post topics"
+
+
+def _records(df: pd.DataFrame) -> list[dict]:
+    return [] if df is None or df.empty else df.to_dict("records")
+
+
+def audience(platform: str, username: str) -> dict:
+    """Suspicious accounts, loyal commenters and posts with the same commenters (osint.py) for one profile."""
+    cache_key = (key_of(platform, username), DATA_VERSION)
+    if cache_key in _audience_cache:
+        return _audience_cache[cache_key]
+    _, posts, comm = load_dataset(platform, username)
+    owner = username.lower()
+    sus = osint.suspicious_accounts(comm, owner=owner)
+    loyal = osint.loyal_commenters(comm, owner=owner)
+    if not loyal.empty:
+        loyal = loyal[loyal["posts"] >= 2]
+    result = {"comments": 0 if comm is None else len(comm),
+              "tag_farms": sus["tag_farms"], "copy_paste": sus["copy_paste"], "digit_names": sus["digit_names"],
+              "loyal": _records(loyal), "overlap": _records(osint.audience_overlap(comm, posts, owner))}
+    _audience_cache.clear()  # one profile at a time
+    _audience_cache[cache_key] = result
+    return result
+
+
+def post_topics(platform: str, username: str, max_posts: int = TOPIC_POSTS) -> list[dict]:
+    """Key words of the newest posts (TF-IDF over caption + comments): what each post was about."""
+    cache_key = (key_of(platform, username), DATA_VERSION, max_posts)
+    if cache_key in _topics_cache:
+        return _topics_cache[cache_key]
+    _, posts, comm = load_dataset(platform, username)
+    docs = osint.post_documents(posts, comm, max_posts=max_posts)
+    keys = osint.key_lemmas_by_post(docs)
+    info = {}
+    if posts is not None and not posts.empty:
+        dates = pd.to_datetime(posts["post_date"], errors="coerce") if "post_date" in posts else [pd.NaT] * len(posts)
+        for sc, cap, d in zip(posts["shortcode"].astype(str), posts["post_caption"], dates):
+            info[sc] = (d, " ".join(str(cap or "").split()))
+    rows = []
+    for sc, lemmas in keys.items():
+        d, caption = info.get(sc, (pd.NaT, ""))
+        rows.append({"shortcode": sc, "date": None if pd.isna(d) else d, "caption": caption,
+                     "lemmas": [w for w, _ in lemmas]})
+    rows.sort(key=lambda r: (r["date"] is not None, r["date"].value if r["date"] is not None else 0), reverse=True)
+    rows = rows[:max_posts]
+    _topics_cache.clear()
+    _topics_cache[cache_key] = rows
+    return rows
+
+
+def dossier(platform: str, username: str, author: str) -> dict | None:
+    """Everything about one commenter in this profile, plus the other saved profiles they comment on."""
+    author = author.strip().lstrip("@").lower()
+    if not author:
+        return None
+    _, posts, comm = load_dataset(platform, username)
+    d = osint.user_dossier(author, posts, comm)
+    elsewhere = []
+    if database.is_postgres_available():
+        other = database.find_author_comments(author)
+        if not other.empty:
+            other = other[~((other["platform"] == platform) & (other["profile"].astype(str).str.lower() == username.lower()))]
+            per = other.groupby(["platform", "profile"]).size().sort_values(ascending=False)
+            elsewhere = [(plat, prof, int(n)) for (plat, prof), n in per.items()]
+    if d is None and not elsewhere:
+        return None
+    d = d or {"username": author, "comments": 0, "posts": [], "posts_total": 0, "rank": None, "commenters": 0,
+              "mentions_made": [], "mentioned_by": [], "lemmas": [], "samples": [], "flags": []}
+    d["elsewhere"] = elsewhere
+    copied = next((int(m.group()) for f in d["flags"] for m in [re.match(r"\d+", f)] if m and not f.startswith("5+")), 0)
+    d["flags"] = ((["5+ digits in the username"] if re.search(r"\d{5,}", author) else [])
+                  + ([f"{copied} comments copied by 3+ accounts"] if copied else []))
+    return d
+
+
+def save_giveaway(result: dict, folder: str | None = None) -> str:
+    """Rules, winners and every entry of a giveaway as an Excel file (3 sheets)."""
+    r = result
+    rules = {
+        "Post": r["shortcode"], "Required word": r["rules"]["word"] or "—",
+        "Friend tags, at least": r["rules"]["min_tags"],
+        "1 entry per user": "yes" if r["rules"]["one_per_user"] else "no",
+        "Bot filter": ", ".join(r["rules"]["bots"]) or "no",
+        "Must follow": f"@{r['must_follow']}" if r["must_follow"] else "—",
+        "Comments": r["comments"], "Entries": r["entries"], "Seed": r["seed"],
+        "Drawn at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    folder = folder or reports_dir()
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"giveaway_{r['shortcode']}_{datetime.now():%Y-%m-%d_%H-%M-%S}.xlsx")
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        for sheet, df in giveaway_core.result_tables(r["pool"], r["winners"], rules).items():
+            scraper._sanitize_df_for_excel(df).to_excel(writer, sheet_name=sheet, index=False)
     add_recent("file", os.path.basename(path), "neutral", "FILE", path)
     return os.path.abspath(path)

@@ -165,7 +165,10 @@ class MentionView:
                     with ui.row().classes("w-full justify-between no-wrap"):
                         ui.label(name).classes("text-[13px] text-[#aaa7ae]")
                         ui.label(value).classes("text-[13px] font-mono truncate")
-                btn("Add to scrape queue", "play_arrow", "secondary", self.add_to_queue).classes("self-start")
+                with ui.row().classes("gap-2"):
+                    btn("Dossier", "badge", "secondary", lambda: ui.navigate.to(
+                        f"/audience?tab=dossier&u={self.selected}"))
+                    btn("Add to scrape queue", "play_arrow", "secondary", self.add_to_queue)
         with ui.column().classes("w-full gap-2.5 px-6 py-5 rounded bg-[#28232e]"):
             ui.label("Strongest links").classes("text-lg font-semibold")
             for a, b, w in (g["edges"][:5] if g else []):
@@ -173,6 +176,21 @@ class MentionView:
                         "click", lambda n=a: self.select(n)):
                     ui.label(f"{a} → {b}").classes("text-[13px] truncate")
                     ui.label(f"{w:,}").classes("text-[13px] font-mono text-[#aaa7ae]")
+        groups = g.get("groups", []) if g else []
+        if groups:
+            with ui.column().classes("w-full gap-2.5 px-6 py-5 rounded bg-[#28232e]"):
+                with ui.row().classes("w-full items-baseline gap-3 no-wrap"):
+                    ui.label("Friend groups").classes("text-lg font-semibold")
+                    ui.label(f"{len(g['mutual']):,} pairs tag each other").classes("text-[13px] text-[#aaa7ae]")
+                for i, group in enumerate(groups[:4], 1):
+                    with ui.row().classes("w-full gap-1 items-baseline no-wrap"):
+                        ui.label(f"{i}.").classes("text-[13px] text-[#aaa7ae] w-4 shrink-0")
+                        with ui.row().classes("gap-x-2 gap-y-0"):
+                            for n in group[:6]:
+                                ui.label(f"@{n}").classes("text-[13px] cursor-pointer hover:text-white").on(
+                                    "click", lambda n=n: self.select(n))
+                            if len(group) > 6:
+                                ui.label(f"+{len(group) - 6}").classes("text-[13px] text-[#aaa7ae]")
 
     # ------------------------------------------------------------------ actions
     def add_to_queue(self):

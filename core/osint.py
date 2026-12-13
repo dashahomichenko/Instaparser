@@ -1,5 +1,5 @@
 """
-OSINT-аналітика коментарів (NetworkX + PyVis):
+OSINT-аналітика коментарів (NetworkX):
   • граф згадок — хто кого відмічає через @, спільноти та підозрілі акаунти;
   • смислова мапа «пости → ключові леми»;
   • досьє на користувача;
@@ -281,6 +281,3 @@ def loyal_commenters(df_comm: pd.DataFrame, owner: str = "", top: int = 15) -> p
     rows = [{"author": f"@{a}", "posts": len(p), "comments": total[a]} for a, p in posts.items()]
     df = pd.DataFrame(rows, columns=["author", "posts", "comments"])
     return df.sort_values(["posts", "comments", "author"], ascending=[False, False, True]).head(top).reset_index(drop=True)
-
-
-# ---------------------------------------------------------------- інтерактивний HTML (PyVis)

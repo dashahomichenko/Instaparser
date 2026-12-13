@@ -439,6 +439,14 @@ class HomeView:
                         self.ga_follow = ui.input(placeholder="@post author").props(
                             "dense outlined dark color=accent").classes("w-36")
                     self.ga_follow_on.tooltip("The winner has to follow this account. Needs Instagram sign-in.")
+                    with ui.row().classes("items-center gap-2 no-wrap pt-1"):
+                        ui.label("Winners").classes("pl-2")
+                        self.ga_count = ui.number(value=1, min=1, max=50, precision=0).props(
+                            "dense outlined dark color=accent").classes("w-20")
+                        ui.label("Seed").classes("pl-2")
+                        self.ga_seed = ui.input(placeholder="now").props("dense outlined dark color=accent").classes(
+                            "w-36")
+                    self.ga_seed.tooltip("The same seed and comments always give the same winners. Empty = date and time.")
                 with ui.column().classes("gap-1"):
                     label_caps("Fairness")
                     self.ga_unique = ui.switch("1 entry per user", value=True).props("color=accent")
@@ -455,12 +463,27 @@ class HomeView:
                     self.ga_bot_box.bind_visibility_from(self.ga_bots, "value")
             self.winner_box()
             with ui.row().classes("gap-3"):
-                self.pick_btn = btn("Pick winner", "redeem", "primary", lambda: self.draw(again=False))
-                self.again_btn = btn("Draw again", "refresh", "secondary", lambda: self.draw(again=True))
+                self.pick_btn = btn("Pick winners", "redeem", "primary", lambda: self.draw(again=False))
+                self.again_btn = btn("Reserve winner", "person_add", "secondary", lambda: self.draw(again=True))
+                self.again_btn.tooltip("One more winner, e.g. if someone doesn't answer")
+                btn("Save to Excel", "download", "secondary", self.save_giveaway)
         return exp
 
     def bot_filter(self) -> list[str]:
         return [k for k, box in self.ga_bot_checks.items() if box.value] if self.ga_bots.value else []
+
+    async def save_giveaway(self):
+        if not (self.ga_result and self.ga_result.get("winners")):
+            ui.notify("Pick the winners first.", type="warning")
+            return
+        try:
+            path = await run.io_bound(service.save_giveaway, self.ga_result)
+        except Exception as e:
+            ui.notify(f"Could not save: {e}", type="negative", multi_line=True)
+            return
+        ui.notify(f"Saved {path}", type="positive", multi_line=True)
+        self.side_tasks.refresh()
+        service.open_path(path)
 
     def save_bot_checks(self):
         service.STATE["filter_bots"] = bool(self.ga_bots.value)
@@ -475,10 +498,14 @@ class HomeView:
         with ui.row().classes("w-full items-center gap-3.5 px-4 py-3.5 rounded bg-[#332d3b] no-wrap"):
             with ui.column().classes("flex-1 gap-0.5 min-w-0"):
                 skipped = r.get("not_following") or []
-                if r["winner"]:
-                    ui.label(f"@{r['winner']['author']}").classes("text-lg font-semibold")
-                    ui.label(f"“{r['winner']['comment_text'][:160]}”").classes("text-[13px] text-[#d5d3d6] truncate")
-                else:
+                winners = r.get("winners") or []
+                for i, w in enumerate(winners, 1):
+                    with ui.row().classes("w-full gap-2 items-baseline no-wrap"):
+                        if len(winners) > 1:
+                            ui.label(f"{i}.").classes("text-[13px] text-[#aaa7ae] w-5 shrink-0")
+                        ui.label(f"@{w['author']}").classes("text-lg font-semibold shrink-0")
+                        ui.label(f"“{w['comment_text'][:160]}”").classes("text-[13px] text-[#d5d3d6] truncate")
+                if not winners:
                     ui.label("No comment matches the rules" if not r["entries"] else
                              f"{len(skipped)} drawn people don't follow @{r['must_follow']}" if skipped else
                              "Everyone has been drawn already").classes("text-lg font-semibold")
@@ -492,26 +519,38 @@ class HomeView:
                                        sorted(bots.items(), key=lambda kv: -kv[1]) if k in BOT_LABELS)
                     ui.label(f"Filtered as bots: {sum(bots.values()):,} ({detail})").classes(
                         "text-[13px] text-[#aaa7ae]")
-            if r["winner"]:
-                badge("Winner", "positive")
+            if r.get("winners"):
+                badge("Winners" if len(r["winners"]) > 1 else "Winner", "positive")
 
     async def draw(self, again: bool):
         if not self.ga_url.value.strip():
             ui.notify("Paste the giveaway post URL first.", type="warning")
             return
-        if again and self.ga_result and self.ga_result.get("winner"):
-            self.ga_excluded.append(self.ga_result["winner"]["author"])
-        elif not again:
+        old = self.ga_result if again else None
+        if again and not (old and old.get("winners")):
+            ui.notify("Pick the winners first.", type="warning")
+            return
+        if not again:
             self.ga_excluded = []
+        exclude = self.ga_excluded + ([w["author"] for w in old["winners"]] if old else [])
+        # a reserve winner uses its own seed made from the first one, so it can be checked too
+        seed = f"{old['seed']}/reserve {len(old['winners'])}" if old else (self.ga_seed.value or "")
         self.pick_btn.props("loading")
         try:
-            self.ga_result = await run.io_bound(
+            r = await run.io_bound(
                 service.giveaway, self.ga_url.value,
                 self.ga_word.value if self.ga_word_on.value else "",
                 int(self.ga_tags.value or 0) if self.ga_tags_on.value else 0,
-                bool(self.ga_unique.value), self.bot_filter(), self.ga_excluded,
-                must_follow=(self.ga_follow.value or "") if self.ga_follow_on.value else None)
-            self.ga_excluded.extend(self.ga_result.get("not_following") or [])
+                bool(self.ga_unique.value), self.bot_filter(), exclude,
+                must_follow=(self.ga_follow.value or "") if self.ga_follow_on.value else None,
+                count=1 if old else int(self.ga_count.value or 1), seed=seed)
+            self.ga_excluded.extend(r.get("not_following") or [])
+            if old:
+                if not r["winners"]:
+                    ui.notify("Nobody else can win: everyone who entered has been drawn.", type="info")
+                r = {**old, "winners": old["winners"] + r["winners"],
+                     "not_following": old.get("not_following", []) + r.get("not_following", [])}
+            self.ga_result = r
         except Exception as e:
             ui.notify(str(e), type="negative", multi_line=True)
         finally:

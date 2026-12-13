@@ -20,10 +20,16 @@ Text analysis: top lemmas (Ukrainian words in their base form, with Pymorphy3), 
 
 BM25 search: finds comments by words in any word form, in one profile, several profiles or all of them.
 
-Mention graph: who @mentions whom in the comments, saved as PNG.
+Mention graph: who @mentions whom in the comments, friend groups that tag each other, saved as PNG.
 
-Giveaway: picks a winner among the comments of a post, with rules (required word, tagged friends, bot filter,
-excluded accounts). It can also check that the winner follows an account (needs Instagram sign-in).
+Audience: accounts that look like bots (tag many people, same text from several accounts, usernames with many
+digits), loyal commenters, posts with the same commenters, key words of each post, and a dossier on any commenter
+(their comments, tags, top words and the other saved profiles they comment on).
+
+Giveaway: picks one or more winners among the comments of a post, with rules (required word, tagged friends,
+bot filter). The same seed always gives the same winners, so the draw can be checked. Reserve winners can be added,
+and the rules, winners and all entries are saved to Excel. It can also check that the winners follow an account
+(needs Instagram sign-in).
 
 Export: Word, PDF, Excel (3 sheets) and CSV.
 
@@ -57,7 +63,7 @@ py -3.12 app.py
 It opens in its own window. To use it in a browser tab instead: py -3.12 app.py --browser and open http://localhost:8080.
 
 Screens: Home (scraping and the giveaway), Profiles, profile page, Batch mode, Text analysis, BM25 search,
-Mention graph, Database, Settings and Sign in. "Sample data" on Home loads a made-up profile to try the app
+Mention graph, Audience, Database, Settings and Sign in. "Sample data" on Home loads a made-up profile to try the app
 without scraping.
 
 4. Tests

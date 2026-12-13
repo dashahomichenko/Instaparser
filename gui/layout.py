@@ -25,7 +25,8 @@ NAV = [
     ("MAIN", [("Home", "home", "/"), ("Profiles", "person", "/profiles")]),
     ("COLLECT", [("Batch Mode", "link", "/batch"), ("Scraping", "play_arrow", "/?step=2")]),
     ("ANALYSIS", [("Text Analysis", "title", "/analysis"), ("BM25 Search", "search", "/search"),
-                  ("Mention Graph", "hub", "/mentions"), ("Giveaway", "redeem", "/?step=3")]),
+                  ("Mention Graph", "hub", "/mentions"), ("Audience", "groups", "/audience"),
+                  ("Giveaway", "redeem", "/?step=3")]),
     ("EXPORT", [("Reports", "download", "/report"), ("Database", "storage", "/database")]),
 ]
 

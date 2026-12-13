@@ -100,7 +100,9 @@ class ProfileDetailView:
                 with ui.row().classes("items-center gap-2.5 no-wrap"):
                     ui.label(f"@{d['username']}").classes("text-[32px] leading-10 font-bold truncate")
                     platform_tag(d["platform"])
-                    if d["in_db"]:
+                    if d.get("sample"):
+                        badge("Sample data", "info")
+                    elif d["in_db"]:
                         badge(f"In DB · {d['latest']}" if d["latest"] else "In DB", "positive")
                     else:
                         badge("In memory", "warning")
@@ -109,13 +111,16 @@ class ProfileDetailView:
                     ui.label(about[:220]).classes("text-base text-[#aaa7ae]")
                 with ui.row().classes("gap-5 text-[13px]"):
                     for value, name in ((service.compact_number(d["followers"]), "followers"),
-                                        (f"{d['stored_posts']:,}", "posts in DB"), (f"{d['comments']:,}", "comments"),
+                                        (f"{d['stored_posts']:,}", "posts in DB" if d["in_db"] else "posts saved"), (f"{d['comments']:,}", "comments"),
                                         (f"{d['posts_count']:,}" if d["posts_count"] else "—", "total posts on profile")):
                         with ui.row().classes("gap-1.5 items-baseline"):
                             ui.label(value).classes("font-medium")
                             ui.label(name).classes("text-[#aaa7ae]")
             with ui.column().classes("items-end gap-2 shrink-0"):
                 self.sync_btn = btn("Sync now", "sync", "secondary", self.sync_now)
+                self.sample = bool(d.get("sample"))
+                if self.sample:
+                    self.sync_btn.tooltip("Sample data is made up, so there is nothing to scrape.")
                 self.sync_note = ui.label("").classes("text-[13px] text-[#a6b7c0]")
                 self.watch_sync()
 
@@ -246,8 +251,9 @@ class ProfileDetailView:
                     ui.label(v)
             label_caps("Bio")
             ui.label(d["bio"] or "—").classes("whitespace-pre-line")
-            btn(f"Open on {'Threads' if d['platform'] == 'threads' else 'Instagram'}", "open_in_new", "ghost",
-                lambda: webbrowser.open(d["profile_url"])).classes("self-start")
+            if not d.get("sample"):
+                btn(f"Open on {'Threads' if d['platform'] == 'threads' else 'Instagram'}", "open_in_new", "ghost",
+                    lambda: webbrowser.open(d["profile_url"])).classes("self-start")
 
     # ------------------------------------------------------------------ side: export, import, session
     def export_panel(self, d: dict):
@@ -262,9 +268,10 @@ class ProfileDetailView:
             name = ui.label("").classes("text-[13px]")
 
             def preview():
-                ext = EXTENSIONS[fmt.value]
+                ext = EXTENSIONS[fmt.value]  # same names as core/scraper.py export_data
                 stem = f"{d['username']}_{datetime.now():%Y-%m-%d_%H-%M-%S}"
-                name.set_text(f"{stem}.xlsx + .csv" if ext == "xlsx" else f"{stem}.{ext}")
+                kind = "data" if ext == "xlsx" else "report"
+                name.set_text(f"{d['platform']}_{kind}_{stem}.{ext}" + (" + 3 .csv" if ext == "xlsx" else ""))
 
             preview()
             fmt.on_value_change(preview)
@@ -378,7 +385,7 @@ class ProfileDetailView:
             self.sync_note.set_text("queued in the current scrape")
             self.syncing = True
         else:
-            self.sync_btn.set_enabled(not (job and job.active))
+            self.sync_btn.set_enabled(not (job and job.active) and not getattr(self, "sample", False))
             self.sync_note.set_text("")
             if self.syncing:  # just finished: reload what was collected
                 self.syncing = False

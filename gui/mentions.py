@@ -159,8 +159,9 @@ class MentionView:
             with ui.column().classes("w-full gap-2.5 px-6 py-5 rounded bg-[#28232e]"):
                 ui.label("SELECTED").classes("text-[13px] font-bold text-[#aaa7ae]")
                 ui.label(f"@{self.selected}").classes("text-lg font-semibold")
-                for name, value in (("Mentioned", f"{info['mentioned']:,} times"),
-                                    ("Mentions others", f"{info['mentions']:,} times"),
+                times = lambda n: f"{n:,} time" if n == 1 else f"{n:,} times"  # noqa: E731
+                for name, value in (("Mentioned", times(info["mentioned"])),
+                                    ("Mentions others", times(info["mentions"])),
                                     ("Most linked with", f"@{info['partner']}" if info["partner"] else "—")):
                     with ui.row().classes("w-full justify-between no-wrap"):
                         ui.label(name).classes("text-[13px] text-[#aaa7ae]")

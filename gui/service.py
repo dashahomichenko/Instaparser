@@ -198,7 +198,9 @@ def load_dataset(platform: str, username: str, max_age: float = 20.0) -> tuple[p
     if hit and time.time() - hit[0] < max_age:
         return hit[1]
     frames = None
-    if database.is_postgres_available():
+    if key in SAMPLE_KEYS:  # sample data is always the clean copy in memory, even if the database has that name
+        frames = _memory.get(key)
+    elif database.is_postgres_available():
         frames = database.fetch_profile_from_db(username, platform=platform)
         if frames[0].empty:
             frames = None
@@ -291,12 +293,11 @@ def overview() -> dict:
         stats.update(profiles=len(_memory), posts=mem_posts, comments=mem_comm)
     runs = STATE["runs"]
     last = runs[0] if runs else None
-    prev = runs[1] if len(runs) > 1 else None
     return {
         "db": stats["connected"],
         "profiles": stats["profiles"], "posts": stats["posts"], "comments": stats["comments"],
         "instagram": stats.get("instagram", {}), "threads": stats.get("threads", {}),
-        "last_run": last, "prev_run": prev,
+        "last_run": last,
         "ig": instagram_session(),
         "threads_login": threads_parser.has_threads_profile(),
     }
@@ -439,6 +440,10 @@ def start_scrape(accounts: list[dict], options: dict, remember: bool = True) -> 
         raise RuntimeError("A scrape is already running.")
     if LOGIN and LOGIN.active:
         raise RuntimeError("Close the login window first: it uses the same browser profile.")
+    samples = [a for a in accounts if key_of(a["platform"], a["username"]) in SAMPLE_KEYS]
+    accounts = [a for a in accounts if a not in samples]
+    if not accounts:
+        raise RuntimeError("Sample data is made up, so there is nothing to scrape.")
     opts = {**DEFAULT_OPTIONS, **options}
     if remember:
         STATE["options"] = opts
@@ -618,6 +623,8 @@ def job_account_state(platform: str, username: str) -> dict | None:
 # ---------------------------------------------------------------- profiles directory
 def profile_status(platform: str, username: str, stored_posts: int, posts_count: int) -> tuple[str, str]:
     """(tone, label) for the status badge of a profile."""
+    if key_of(platform, username) in SAMPLE_KEYS:
+        return "info", "SAMPLE"
     live = job_account_state(platform, username)
     if live and live["state"] == "running":
         return "info", f"{JOB.current}/{JOB.total}" if JOB.total else "RUNNING"
@@ -636,6 +643,8 @@ def profile_status(platform: str, username: str, stored_posts: int, posts_count:
 def list_profiles(search: str = "") -> list[dict]:
     online = database.is_postgres_available()
     items = database.list_profiles("all", search) if online else []
+    # a sample profile replaces a database row with the same name (old console demos were saved there)
+    items = [p for p in items if key_of(p["platform"], p["username"]) not in SAMPLE_KEYS]
     q = (search or "").strip().lower()
     for key, (prof, posts, comm) in list(_memory.items()):
         if online and key not in SAMPLE_KEYS:
@@ -698,6 +707,7 @@ def profile_detail(platform: str, username: str) -> dict | None:
         "last_collected": last.get("at"),
         "run_time": last.get("elapsed"),
         "status_tone": tone, "status": label,
+        "sample": key_of(platform, username) in SAMPLE_KEYS,
     }
 
 
@@ -1137,6 +1147,7 @@ def profile_full(platform: str, username: str) -> dict | None:
         "has_photos": os.path.isdir(media_dir) and any(os.scandir(media_dir)),
         "last_collected": last.get("at"), "status": label, "status_tone": tone,
         "in_db": database.is_postgres_available() and key_of(platform, username) not in SAMPLE_KEYS,
+        "sample": key_of(platform, username) in SAMPLE_KEYS,
     }
 
 

@@ -102,7 +102,7 @@ class HomeView:
         self.st_profiles[1].set_text(f"IG {ig:,} · Threads {th:,}" if ov["db"] else "in memory only")
         self.st_posts[0].set_text(service.compact_number(ov["posts"]))
         self.st_comments[0].set_text(service.compact_number(ov["comments"]))
-        last, prev = ov["last_run"], ov["prev_run"]
+        last = ov["last_run"]
         if last:
             self.st_posts[1].set_text(f"+{last['posts_delta']:,} new last run" if last.get("posts_delta") is not None
                                       else f"{last['posts']:,} collected last run")
@@ -110,13 +110,9 @@ class HomeView:
                                          if last.get("comments_delta") is not None
                                          else f"{last['comments']:,} collected last run")
             self.st_run[0].set_text(service.clock(last["elapsed"]))
-            if prev and prev["elapsed"]:
-                diff = round(100 * (prev["elapsed"] - last["elapsed"]) / prev["elapsed"])
-                self.st_run[1].set_text(f"{abs(diff)}% {'faster' if diff >= 0 else 'slower'} than last time")
-                self.st_run[1].style(f"color:{'#aabdac' if diff >= 0 else '#f5cd6b'}")
-            else:
-                self.st_run[1].set_text(f"{last['accounts']} profile(s), "
-                                        f"{datetime.fromisoformat(last['at']):%b %d, %H:%M}")
+            n = last["accounts"]
+            self.st_run[1].set_text(f"{n} {'profile' if n == 1 else 'profiles'}, "
+                                    f"{datetime.fromisoformat(last['at']):%b %d, %H:%M}")
         else:
             for card in (self.st_posts, self.st_comments, self.st_run):
                 card[1].set_text("no runs yet")
@@ -591,7 +587,7 @@ class HomeView:
                 if d:
                     badge(d["status"] if d["status"] not in ("DONE",) else "IN DB", d["status_tone"])
             if not d:
-                ui.label("No profiles yet.").classes("text-[13px] text-[#aaa7ae]")
+                ui.label("No profile open. Pick one in Profiles.").classes("text-[13px] text-[#aaa7ae]")
             else:
                 with ui.column().classes("gap-1 w-full"):
                     with ui.row().classes("items-center gap-2"):
@@ -610,17 +606,22 @@ class HomeView:
                     if a and a["languages"] else ("…" if a is None else "—")
                 lemma = f"{a['lemmas'][0]['lemma']} · {a['lemmas'][0]['count']}" if a and a["lemmas"] else \
                     ("…" if a is None else "—")
-                collected = datetime.fromisoformat(d["last_collected"]).strftime("%b %d, %H:%M") \
-                    if d["last_collected"] else "—"
+                rows = [("Language", langs), ("Top lemma", lemma)]
+                if d["run_time"]:  # profiles collected before the app kept a run history have no run to show
+                    rows.insert(0, ("Run time", service.clock(d["run_time"])))
+                if d["last_collected"]:
+                    rows.insert(0, ("Last collected",
+                                    datetime.fromisoformat(d["last_collected"]).strftime("%b %d, %H:%M")))
                 with ui.column().classes("w-full gap-1.5 text-[13px]"):
-                    for k, v in (("Last collected", collected), ("Run time", service.clock(d["run_time"])
-                                 if d["run_time"] else "—"), ("Language", langs), ("Top lemma", lemma)):
+                    for k, v in rows:
                         with ui.row().classes("w-full justify-between"):
                             ui.label(k).classes("text-[#aaa7ae]")
                             ui.label(v)
                 with ui.row().classes("gap-2.5"):
-                    btn("Fetch new posts", "refresh", "secondary",
-                        lambda: self.start_scrape([{"platform": d["platform"], "username": d["username"]}]))
+                    fetch = btn("Fetch new posts", "refresh", "secondary",
+                                lambda: self.start_scrape([{"platform": d["platform"], "username": d["username"]}]))
+                    if d.get("sample"):
+                        fetch.disable()
                     btn("Open", "open_in_new", "ghost",
                         lambda: ui.navigate.to(profile_href(d["platform"], d["username"])))
         self.side_tasks()

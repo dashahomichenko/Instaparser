@@ -971,7 +971,8 @@ def load_demo_data():
             "post_caption": "Нова арабіка з Ефіопії вже у продажу! Яка ціна за пачку та чи є доставка у ваше місто? Напишіть у коментарях!",
             "likes": 430,
             "comments_count": 2,
-            "post_url": "https://www.instagram.com/p/Post_1/"
+            "post_url": "https://www.instagram.com/p/Post_1/",
+            "post_date": "2026-12-01 10:00:00"
         },
         {
             "username": "coffee_lviv",
@@ -979,7 +980,8 @@ def load_demo_data():
             "post_caption": "Великий розіграш кавового набору! Умови: підписка, лайк та відмітити друга у коментарях через @.",
             "likes": 890,
             "comments_count": 2,
-            "post_url": "https://www.instagram.com/p/Post_2/"
+            "post_url": "https://www.instagram.com/p/Post_2/",
+            "post_date": "2026-12-08 18:30:00"
         }
     ])
     df_comm = pd.DataFrame([

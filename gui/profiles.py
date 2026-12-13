@@ -268,12 +268,15 @@ class ProfilesView:
         with ui.row().classes("w-full gap-2.5 no-wrap"):
             btn("Analyze", "title", "primary",
                 lambda: ui.navigate.to(f"/analysis?p={d['platform']}:{d['username']}")).classes("flex-1")
-            btn("Fetch new", "refresh", "secondary", lambda: self.fetch_new(d)).classes("flex-1")
+            fetch = btn("Fetch new", "refresh", "secondary", lambda: self.fetch_new(d)).classes("flex-1")
+            if d.get("sample"):
+                fetch.disable()
         btn("Full profile & export", "article", "secondary",
             lambda: ui.navigate.to(profile_href(d["platform"], d["username"]))).classes("w-full")
         with ui.row().classes("w-full justify-between"):
             site = "Threads" if d["platform"] == "threads" else "Instagram"
-            btn(f"Open on {site}", "open_in_new", "ghost", lambda: webbrowser.open(d["profile_url"]))
+            if not d.get("sample"):  # the sample is made up: there is no real page to open
+                btn(f"Open on {site}", "open_in_new", "ghost", lambda: webbrowser.open(d["profile_url"]))
             btn("Delete", "delete_outline", "ghost", lambda: self.confirm_delete(d))
 
     def status_box(self, d: dict):
@@ -296,7 +299,8 @@ class ProfilesView:
                 badge(d["status"], d["status_tone"])
                 when = datetime.fromisoformat(d["last_collected"]).strftime("%b %d, %H:%M") \
                     if d["last_collected"] else None
-                text = f"Last collected {when}" if when else "Collected earlier"
+                text = "Made up, kept in memory only" if d.get("sample") else \
+                    f"Last collected {when}" if when else "Collected earlier"
                 if d["run_time"]:
                     text += f" · took {service.clock(d['run_time'])}"
                 ui.label(text).classes("text-[13px] text-[#aaa7ae]")

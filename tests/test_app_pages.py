@@ -146,6 +146,23 @@ class SampleDataTests(StateTestCase):
         self.assertNotIn(key, service._memory)
         self.assertIsNone(service.STATE["current"])
 
+    def test_sample_wins_over_an_old_copy_in_the_database(self):
+        r = service.load_sample_data()
+        old = {"username": r["username"], "platform": "instagram", "full_name": "", "followers": 0, "posts_count": 2,
+               "stored_posts": 2, "stored_comments": 6, "latest_post_date": None, "profile_url": ""}
+        service._dataset_cache.clear()
+        with mock.patch.object(service.database, "is_postgres_available", return_value=True), \
+                mock.patch.object(service.database, "list_profiles", return_value=[old]), \
+                mock.patch.object(service.database, "fetch_profile_from_db") as fetch:
+            rows = service.list_profiles()
+            d = service.profile_detail("instagram", r["username"])
+        fetch.assert_not_called()
+        self.assertEqual([p["status"] for p in rows], ["SAMPLE"])  # listed once
+        self.assertEqual(d["comments"], 4)
+        self.assertTrue(d["sample"])
+        with self.assertRaises(RuntimeError):
+            service.start_scrape([{"platform": "instagram", "username": r["username"]}], {})
+
     def test_add_to_queue(self):
         self.assertTrue(service.add_to_queue("instagram", "anna"))
         self.assertFalse(service.add_to_queue("instagram", "ANNA"))

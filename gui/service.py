@@ -1,6 +1,6 @@
 """
-Service layer between the NiceGUI screens and the existing console modules
-(main.py, database.py, threads_parser.py, nlp_engine.py).
+Service layer between the NiceGUI screens and the core modules
+(core/scraper.py, database.py, threads_parser.py, nlp_engine.py).
 
 The desktop app has a single window, so the state here is module-level on purpose.
 Everything that touches the network or the database is blocking: call it through
@@ -24,14 +24,9 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-import corpus_search  # noqa: E402
-import database  # noqa: E402
-import db_launcher  # noqa: E402
-import giveaway as giveaway_core  # noqa: E402
-import main  # noqa: E402  (reconfigures stdout to UTF-8, so import before the log capture below)
-import nlp_engine  # noqa: E402
-import osint  # noqa: E402
-import threads_parser  # noqa: E402
+from core import scraper  # noqa: E402  (reconfigures stdout to UTF-8, so import before the log capture below)
+from core import corpus_search, database, db_launcher, nlp_engine, osint, threads_parser  # noqa: E402
+from core import giveaway as giveaway_core  # noqa: E402
 
 from gui import analytics  # noqa: E402
 
@@ -42,7 +37,7 @@ PLATFORMS = ("instagram", "threads")
 
 # ---------------------------------------------------------------- log capture
 class LogBuffer:
-    """Keeps the last lines printed by the parser. Lines overwritten with '\\r' (console progress bars) are dropped."""
+    """Keeps the last lines printed by the parser. Lines overwritten with '\\r' (progress bars) are dropped."""
 
     def __init__(self, maxlen: int = 800):
         self._lines: deque[tuple[int, str]] = deque(maxlen=maxlen)
@@ -276,10 +271,10 @@ def save_memory_to_db() -> int:
 
 # ---------------------------------------------------------------- overview / status
 def instagram_session() -> dict:
-    main.get_instaloader_instance()  # loads instagram_session.json once (no network)
-    name = main.CURRENT_SESSION.get("username") or ""
+    scraper.get_instaloader_instance()  # loads instagram_session.json once (no network)
+    name = scraper.CURRENT_SESSION.get("username") or ""
     known = bool(name) and not name.startswith("невідомий")
-    return {"logged_in": bool(main.CURRENT_SESSION.get("logged_in")), "username": name if known else ""}
+    return {"logged_in": bool(scraper.CURRENT_SESSION.get("logged_in")), "username": name if known else ""}
 
 
 LAST_DB_ONLINE: bool | None = None  # result of the latest overview() call, for quick checks in the UI
@@ -311,8 +306,8 @@ def overview() -> dict:
 def parse_accounts(raw: str, default_platform: str) -> list[dict]:
     """Splits the text from step 1 into unique (platform, username) entries."""
     accounts, seen = [], set()
-    for token in main.split_account_tokens(raw):
-        platform, username = main.parse_profile_input(token)
+    for token in scraper.split_account_tokens(raw):
+        platform, username = scraper.parse_profile_input(token)
         platform = platform or default_platform
         if username and key_of(platform, username) not in seen:
             seen.add(key_of(platform, username))
@@ -356,7 +351,7 @@ class ScrapeJob:
         self._pause = threading.Event()
         self._stop = threading.Event()
 
-    # called by main.collect_profile / threads_parser for every processed post
+    # called by scraper.collect_profile / threads_parser for every processed post
     def progress(self, current, total=None, prefix="", extra="", **_):
         self.current, self.total, self.extra = int(current or 0), total, str(extra or "")
         if self.status == "waiting":
@@ -399,11 +394,11 @@ class ScrapeJob:
         return max(0.0, spent / self.current * (self.total - self.current))
 
     def ask_large(self, requested: int | None, available: int) -> int | None:
-        """main.confirm_large_download in the app: asks in a dialog and waits. Returns max_posts (None = all)."""
+        """scraper.confirm_large_download in the app: asks in a dialog and waits. Returns max_posts (None = all)."""
         limit = large_threshold()
         target = min(requested, available) if requested else available
         if self.options.get("batch") or not limit or target <= limit:
-            return requested  # batch runs alone, without questions, like the console
+            return requested  # batch runs alone, without questions
         acc = self.accounts[self.index]
         self.answer = None
         self._answered.clear()
@@ -457,17 +452,16 @@ def start_scrape(accounts: list[dict], options: dict, remember: bool = True) -> 
 def _run_job(job: ScrapeJob):
     opts = job.options
     mode = opts.get("mode", "all")
-    main.AUTO_CONFIRM_LARGE = True  # never ask questions in the console
-    main.LARGE_DOWNLOAD_ASK = job.ask_large  # big profiles are asked about in the window instead
-    main.MAX_COMMENTS_PER_POST = 0 if mode != "all" else max(1, int(opts.get("comments_per_post") or 50))
-    main.DOWNLOAD_MEDIA = bool(opts.get("save_photos")) and mode != "profile"
-    main.DOWNLOAD_VIDEOS = main.DOWNLOAD_MEDIA and bool(opts.get("save_videos"))
+    scraper.LARGE_DOWNLOAD_ASK = job.ask_large  # big profiles are asked about in the window instead
+    scraper.MAX_COMMENTS_PER_POST = 0 if mode != "all" else max(1, int(opts.get("comments_per_post") or 50))
+    scraper.DOWNLOAD_MEDIA = bool(opts.get("save_photos")) and mode != "profile"
+    scraper.DOWNLOAD_VIDEOS = scraper.DOWNLOAD_MEDIA and bool(opts.get("save_videos"))
     max_posts = 1 if mode == "profile" else (int(opts.get("max_posts") or 0) or None)
 
     fmt = str(opts.get("export_fmt") or "0")  # batch export: 1 Excel+CSV, 2 Word, 3 PDF, 0 database only
     folder = opts.get("export_folder") or EXPORT_DIR
     batch = bool(opts.get("batch"))
-    progress = main._load_batch_progress() if batch else {}
+    progress = scraper._load_batch_progress() if batch else {}
     done = set(progress.get("done", []))
     done_by_fmt = {str(k): set(v) for k, v in (progress.get("done_by_fmt") or {}).items()}
     fmt_done = done_by_fmt.setdefault(fmt, set())
@@ -475,7 +469,7 @@ def _run_job(job: ScrapeJob):
     def persist_progress():
         progress["done"] = sorted(done)
         progress["done_by_fmt"] = {k: sorted(v) for k, v in done_by_fmt.items() if v}
-        main._save_batch_progress(progress)
+        scraper._save_batch_progress(progress)
 
     before = database.get_db_stats()
     instagram_stop = None
@@ -484,7 +478,7 @@ def _run_job(job: ScrapeJob):
         for i, acc in enumerate(job.accounts):
             from_db_only = False
             if acc["state"] == "skipped":  # processed in an earlier batch and the user chose not to re-collect it
-                existing = main.find_existing_export(folder, acc["platform"], acc["username"], fmt)
+                existing = scraper.find_existing_export(folder, acc["platform"], acc["username"], fmt)
                 if fmt not in ("1", "2", "3") or existing:
                     if existing:
                         acc["message"] = f"already in the folder: {os.path.basename(existing)}"
@@ -505,7 +499,7 @@ def _run_job(job: ScrapeJob):
             try:
                 frames = None
                 if batch and fmt in ("1", "2", "3") and (bkey in done or from_db_only):
-                    # collected by an earlier batch: export the new format straight from PostgreSQL, like the console
+                    # collected by an earlier batch: export the new format straight from PostgreSQL
                     db_frames = database.fetch_profile_from_db(acc["username"], platform=acc["platform"])
                     if not db_frames[1].empty:
                         db_prof, db_posts, db_comm = db_frames
@@ -525,12 +519,12 @@ def _run_job(job: ScrapeJob):
                         scraped = False
                         print(f"[БД] @{acc['username']} уже є в базі — повторний збір пропущено.")
                 if frames is None:
-                    main.CURRENT_SESSION["last_block"] = None
-                    frames = main.collect_profile(acc["platform"], acc["username"], max_posts,
+                    scraper.CURRENT_SESSION["last_block"] = None
+                    frames = scraper.collect_profile(acc["platform"], acc["username"], max_posts,
                                                   progress_cb=job.progress, should_stop=job.should_stop)
                 prof, posts, comm = frames
                 _remember(acc["platform"], acc["username"], frames)
-                block = main.CURRENT_SESSION.get("last_block") if scraped and acc["platform"] == "instagram" else None
+                block = scraper.CURRENT_SESSION.get("last_block") if scraped and acc["platform"] == "instagram" else None
                 acc["posts"] = 0 if posts is None else len(posts)
                 acc["comments"] = 0 if comm is None else len(comm)
                 if block:
@@ -551,7 +545,7 @@ def _run_job(job: ScrapeJob):
                                                      "username": acc["username"]})
                                 add_recent("file", os.path.basename(path), "neutral", "FILE", path)
                     except Exception as e:
-                        acc["message"] = f"collected, but export failed: {main.short_error(e)}"
+                        acc["message"] = f"collected, but export failed: {scraper.short_error(e)}"
                         print(f"[Помилка експорту] @{acc['username']}: {e}")
                 if batch and acc["state"] in ("done", "db") and acc["posts"]:
                     if scraped:
@@ -559,7 +553,7 @@ def _run_job(job: ScrapeJob):
                     fmt_done.add(bkey)
                     persist_progress()
             except Exception as e:  # keep going with the next account
-                acc.update(state="error", message=main.short_error(e))
+                acc.update(state="error", message=scraper.short_error(e))
                 print(f"[Помилка] @{acc['username']}: {e}")
                 block = None
             acc["elapsed"] = round(time.time() - job.account_started, 1)
@@ -581,7 +575,7 @@ def _run_job(job: ScrapeJob):
                     consecutive_blocks = 0
                 else:
                     consecutive_blocks += 1
-                    if block[0] in ("login", "checkpoint") or consecutive_blocks >= main.BATCH_MAX_CONSECUTIVE_BLOCKS:
+                    if block[0] in ("login", "checkpoint") or consecutive_blocks >= scraper.BATCH_MAX_CONSECUTIVE_BLOCKS:
                         instagram_stop = block
 
             more = any(a["state"] == "queued" for a in job.accounts[i + 1:])
@@ -593,8 +587,7 @@ def _run_job(job: ScrapeJob):
                 if job.status == "waiting":
                     job.status, job.note = "running", ""
     finally:
-        main.AUTO_CONFIRM_LARGE = False
-        main.LARGE_DOWNLOAD_ASK = None
+        scraper.LARGE_DOWNLOAD_ASK = None
         job.finished = time.time()
         job.status = "stopped" if job.should_stop() else "done"
         after = database.get_db_stats()
@@ -684,7 +677,7 @@ def profile_detail(platform: str, username: str) -> dict | None:
     recent = []
     if posts is not None and not posts.empty:
         for r in posts.head(3).to_dict("records"):
-            caption = main.clean_xml_text(r.get("post_caption")) or "(no text)"
+            caption = scraper.clean_xml_text(r.get("post_caption")) or "(no text)"
             recent.append({"caption": caption.splitlines()[0][:90], "comments": int(r.get("comments_count") or 0),
                            "url": str(r.get("post_url") or "")})
     last = STATE["accounts"].get(key_of(platform, username)) or {}
@@ -693,8 +686,8 @@ def profile_detail(platform: str, username: str) -> dict | None:
     return {
         "platform": platform,
         "username": str(row.get("username") or username),
-        "full_name": main.clean_xml_text(row.get("full_name")),
-        "bio": main.clean_xml_text(row.get("bio")),
+        "full_name": scraper.clean_xml_text(row.get("full_name")),
+        "bio": scraper.clean_xml_text(row.get("bio")),
         "followers": int(row.get("followers") or 0),
         "posts_count": int(row.get("posts_count") or 0),
         "stored_posts": stored_posts,
@@ -751,7 +744,7 @@ def _export(prof, posts, comm, fmt: str, folder: str) -> list[str]:
         except ImportError:
             pass
     os.makedirs(folder, exist_ok=True)
-    return main.export_data(prof, posts, comm, fmt=fmt, folder=folder)
+    return scraper.export_data(prof, posts, comm, fmt=fmt, folder=folder)
 
 
 def export_report(platform: str, username: str, fmt: str = "2", folder: str | None = None,
@@ -806,7 +799,7 @@ def giveaway(url: str, required_word: str, min_tags: int, one_per_user: bool, fi
     if must_follow is not None:
         if platform == "threads":
             raise ValueError("The follow check works for Instagram posts only.")
-        if not main.CURRENT_SESSION.get("logged_in"):
+        if not scraper.CURRENT_SESSION.get("logged_in"):
             raise ValueError("Sign in to Instagram to check who follows the account.")
         must_follow = must_follow.strip().lstrip("@").lower() or post_owner(shortcode)
         if not must_follow:
@@ -814,10 +807,10 @@ def giveaway(url: str, required_word: str, min_tags: int, one_per_user: bool, fi
     platform, comments = _comments_for_post(platform, shortcode)
     source = "database"
     if not comments and platform in (None, "instagram"):
-        if not main.CURRENT_SESSION.get("logged_in"):
+        if not scraper.CURRENT_SESSION.get("logged_in"):
             raise ValueError("This post's comments aren't saved yet. Sign in to Instagram to load them.")
-        loader = main.get_instaloader_instance()
-        comments = main.fetch_comments_by_shortcode(shortcode, loader, max_comments=fetch_limit)
+        loader = scraper.get_instaloader_instance()
+        comments = scraper.fetch_comments_by_shortcode(shortcode, loader, max_comments=fetch_limit)
         platform, source = "instagram", "instagram"
         if comments:
             database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), pd.DataFrame(comments))
@@ -892,14 +885,14 @@ def auth_status() -> dict:
 
 def connect_instagram(cookies: dict, method: str = "sessionid") -> tuple[str, str]:
     """
-    Signs in to Instagram with browser cookies (the console's menu 2, without prompts).
+    Signs in to Instagram with browser cookies.
     Returns (status, message), status: ok | warning | error. Checks the session with one REST API request.
     """
     session_id = cookies.get("sessionid")
     if not session_id:
         return "error", "No sessionid found. Paste the sessionid value or the whole Cookie header."
-    L = main.get_instaloader_instance()
-    main.reset_instagram_auth(L)
+    L = scraper.get_instaloader_instance()
+    scraper.reset_instagram_auth(L)
     jar = L.context._session.cookies
     jar.set("sessionid", session_id, domain=".instagram.com", path="/")
     ds_user_id = cookies.get("ds_user_id") or ""
@@ -913,16 +906,16 @@ def connect_instagram(cookies: dict, method: str = "sessionid") -> tuple[str, st
         if name not in ("sessionid", "ds_user_id", "csrftoken") and value:
             jar.set(name, value, domain=".instagram.com", path="/")
 
-    username, block, detail = main.probe_instagram_session(L)
-    main.CURRENT_SESSION["logged_in"] = True
+    username, block, detail = scraper.probe_instagram_session(L)
+    scraper.CURRENT_SESSION["logged_in"] = True
     if username:
         L.context.username = username
-        main.CURRENT_SESSION["username"] = username
-        main.save_cached_session(L, username)
+        scraper.CURRENT_SESSION["username"] = username
+        scraper.save_cached_session(L, username)
         _record_auth("instagram", method=method, username=username, confirmed=True)
         return "ok", f"Connected to Instagram as @{username}."
-    main.CURRENT_SESSION["username"] = f"невідомий (id {ds_user_id})" if ds_user_id else "невідомий"
-    main.save_cached_session(L, None)
+    scraper.CURRENT_SESSION["username"] = f"невідомий (id {ds_user_id})" if ds_user_id else "невідомий"
+    scraper.save_cached_session(L, None)
     _record_auth("instagram", method=method, username="", confirmed=False)
     reason = {"login": "the session is not valid", "checkpoint": "Instagram asks to confirm the login",
               "rate": "too many requests right now"}.get(block or "", detail or "no answer")
@@ -931,26 +924,26 @@ def connect_instagram(cookies: dict, method: str = "sessionid") -> tuple[str, st
 
 
 def load_instagram_session_file(username: str, path: str) -> str:
-    """Instaloader session file (session-<username>), like the console's 'load session file'."""
-    L = main.get_instaloader_instance()
-    main.reset_instagram_auth(L)
+    """Instaloader session file (session-<username>)."""
+    L = scraper.get_instaloader_instance()
+    scraper.reset_instagram_auth(L)
     L.load_session_from_file(username, path)
     L.context.username = username
-    main.CURRENT_SESSION["logged_in"] = True
-    main.CURRENT_SESSION["username"] = username
-    main.save_cached_session(L, username)
+    scraper.CURRENT_SESSION["logged_in"] = True
+    scraper.CURRENT_SESSION["username"] = username
+    scraper.save_cached_session(L, username)
     _record_auth("instagram", method="file", username=username, confirmed=False)
     return f"Session file loaded for @{username}."
 
 
 def sign_out_instagram():
-    L = main.get_instaloader_instance()
-    main.reset_instagram_auth(L)
+    L = scraper.get_instaloader_instance()
+    scraper.reset_instagram_auth(L)
     L.context.username = None
-    main.CURRENT_SESSION["logged_in"] = False
-    main.CURRENT_SESSION["username"] = None
+    scraper.CURRENT_SESSION["logged_in"] = False
+    scraper.CURRENT_SESSION["username"] = None
     try:
-        os.remove(main.SESSION_CACHE_FILE)
+        os.remove(scraper.SESSION_CACHE_FILE)
     except FileNotFoundError:
         pass
     _auth_meta().pop("instagram", None)
@@ -1050,7 +1043,7 @@ class BrowserLogin:
             self.message = " ".join(notes)
             self.status = "done"
         except Exception as e:
-            self.status, self.message = "error", main.short_error(e)
+            self.status, self.message = "error", scraper.short_error(e)
 
 
 LOGIN: BrowserLogin | None = None
@@ -1081,12 +1074,12 @@ def profile_choices(max_age: float = 60.0) -> list[dict]:
 
 def export_in_folder(acc: dict, fmt: str, folder: str) -> bool:
     """True if this account's report in this format is already saved in the folder."""
-    return bool(main.find_existing_export(folder, acc["platform"], acc["username"], fmt))
+    return bool(scraper.find_existing_export(folder, acc["platform"], acc["username"], fmt))
 
 
 def batch_previously_done(accounts: list[dict], fmt: str) -> set[str]:
     """Keys of accounts that an earlier batch already processed in this export format (batch_progress.json)."""
-    progress = main._load_batch_progress()
+    progress = scraper._load_batch_progress()
     done = set((progress.get("done_by_fmt") or {}).get(str(fmt), []))
     return {key_of(a["platform"], a["username"]) for a in accounts
             if analytics.batch_key(a["platform"], a["username"]) in done}
@@ -1102,7 +1095,7 @@ def profile_full(platform: str, username: str) -> dict | None:
     by_post: dict[str, list] = {}
     if comm is not None and not comm.empty:
         for sc, author, text in zip(comm["shortcode"].astype(str), comm["author"], comm["comment_text"]):
-            by_post.setdefault(sc, []).append({"author": str(author or ""), "text": main.clean_xml_text(text)})
+            by_post.setdefault(sc, []).append({"author": str(author or ""), "text": scraper.clean_xml_text(text)})
     post_rows = []
     if posts is not None and not posts.empty:
         df = posts.copy()
@@ -1111,20 +1104,20 @@ def profile_full(platform: str, username: str) -> dict | None:
         for r in df.to_dict("records"):
             sc = str(r.get("shortcode") or "")
             post_rows.append({
-                "shortcode": sc, "caption": main.clean_xml_text(r.get("post_caption")),
+                "shortcode": sc, "caption": scraper.clean_xml_text(r.get("post_caption")),
                 "likes": int(r.get("likes") or 0), "comments_count": int(r.get("comments_count") or 0),
                 "url": str(r.get("post_url") or ""),
                 "date": "—" if pd.isna(r["_date"]) else r["_date"].strftime("%b %d, %Y"),
                 "comments": by_post.get(sc, []),
             })
     name = str(row.get("username") or username)
-    media_dir = os.path.join(main.MEDIA_DIR, re.sub(r"[^\w.-]", "", name))
+    media_dir = os.path.join(scraper.MEDIA_DIR, re.sub(r"[^\w.-]", "", name))
     last = STATE["accounts"].get(key_of(platform, username)) or {}
     stored = len(post_rows)
     tone, label = profile_status(platform, username, stored, int(row.get("posts_count") or 0))
     return {
         "platform": platform, "username": name,
-        "full_name": main.clean_xml_text(row.get("full_name")), "bio": main.clean_xml_text(row.get("bio")),
+        "full_name": scraper.clean_xml_text(row.get("full_name")), "bio": scraper.clean_xml_text(row.get("bio")),
         "followers": int(row.get("followers") or 0), "posts_count": int(row.get("posts_count") or 0),
         "profile_url": str(row.get("profile_url") or database._profile_url(platform, username)),
         "posts": post_rows, "stored_posts": stored, "comments": 0 if comm is None else len(comm),
@@ -1137,7 +1130,7 @@ def profile_full(platform: str, username: str) -> dict | None:
 
 
 def import_comments(platform: str, username: str, filename: str, data: bytes, post_code: str) -> int:
-    """Comments from a .csv / .xlsx / .json file (the console's menu 7, without prompts). Returns the count."""
+    """Comments from a .csv / .xlsx / .json file. Returns the count."""
     ext = os.path.splitext(filename)[1].lower()
     if ext == ".csv":
         raw = None
@@ -1159,7 +1152,7 @@ def import_comments(platform: str, username: str, filename: str, data: bytes, po
     if df.empty:
         raise ValueError("The file has no comments.")
     for col in df.columns:
-        df[col] = df[col].apply(main.clean_xml_text)
+        df[col] = df[col].apply(scraper.clean_xml_text)
     ok, msg = database.save_to_postgres(pd.DataFrame(), pd.DataFrame(), df, platform=platform)
     key = key_of(platform, username)
     if key in _memory:
@@ -1194,7 +1187,7 @@ def _scope_texts(all_profiles: bool, keys: list[str]) -> tuple[list[str], list[s
     """(comments, post captions) of one, several or all accounts."""
     if not all_profiles and len(keys) == 1:  # one account also works without the database
         _, posts, comm = load_dataset(*keys[0].split(":", 1))
-        return main._analysis_texts(posts, comm, "c"), main._analysis_texts(posts, comm, "p")
+        return scraper._analysis_texts(posts, comm, "c"), scraper._analysis_texts(posts, comm, "p")
     if not database.is_postgres_available():
         raise RuntimeError("The database is offline, so only one account can be analysed at a time.")
     profiles = None if all_profiles else [tuple(k.split(":", 1)) for k in keys]
@@ -1249,7 +1242,7 @@ def bm25_search(platform: str, username: str, query: str, top_k: int = 15) -> di
     for r in res.to_dict("records"):
         sc = str(r.get("shortcode") or "")
         rows.append({"score": float(r.get("bm25_score") or 0), "author": str(r.get("author") or ""),
-                     "comment": main.clean_xml_text(r.get("comment_text")), "shortcode": sc, "url": urls.get(sc, "")})
+                     "comment": scraper.clean_xml_text(r.get("comment_text")), "shortcode": sc, "url": urls.get(sc, "")})
     return {"rows": rows, "corpus": len(comm), "similar": similar}
 
 
@@ -1305,7 +1298,7 @@ def search_comments(all_profiles: bool, keys: list[str], query: str, top_k: int 
     for r in found.to_dict("records"):
         sc, plat, prof = str(r.get("shortcode") or ""), str(r.get("platform")), str(r.get("profile") or "")
         rows.append({"score": float(r.get("bm25_score") or 0), "platform": plat, "profile": prof,
-                     "author": str(r.get("author") or ""), "comment": main.clean_xml_text(r.get("comment_text")),
+                     "author": str(r.get("author") or ""), "comment": scraper.clean_xml_text(r.get("comment_text")),
                      "shortcode": sc, "url": database._post_url(plat, sc, prof) if sc else ""})
     return {"rows": rows, "corpus": engine.size, "profiles": len(engine.profiles), "similar": similar}
 
@@ -1314,9 +1307,9 @@ def search_comments(all_profiles: bool, keys: list[str], query: str, top_k: int 
 def large_threshold() -> int:
     """Ask before downloading more posts than this from one profile (0 = never ask)."""
     try:
-        return max(0, int(STATE.get("large_threshold", main.LARGE_DOWNLOAD_THRESHOLD)))
+        return max(0, int(STATE.get("large_threshold", scraper.LARGE_DOWNLOAD_THRESHOLD)))
     except (TypeError, ValueError):
-        return main.LARGE_DOWNLOAD_THRESHOLD
+        return scraper.LARGE_DOWNLOAD_THRESHOLD
 
 
 def reports_dir() -> str:
@@ -1358,13 +1351,13 @@ def reset_settings() -> dict:
 # ---------------------------------------------------------------- Instagram session check, retry after a block
 def check_instagram_session() -> dict | None:
     """
-    Before a batch, like the console: one request to see if Instagram accepts the saved session now.
+    Before a batch: one request to see if Instagram accepts the saved session now.
     None = it does, or there is no session. Otherwise {'block': kind or None, 'reply': Instagram's answer}.
     """
-    L = main.get_instaloader_instance()
-    if not (main.CURRENT_SESSION.get("logged_in") or L.context.is_logged_in):
+    L = scraper.get_instaloader_instance()
+    if not (scraper.CURRENT_SESSION.get("logged_in") or L.context.is_logged_in):
         return None
-    username, block, detail = main.probe_instagram_session(L)
+    username, block, detail = scraper.probe_instagram_session(L)
     return None if username else {"block": block, "reply": detail}
 
 
@@ -1413,7 +1406,7 @@ def follows_account(user: str, account: str) -> bool:
     Is @user among @account's followers? Searches the follower list through Instagram's mobile API:
     one request, plus one the first time to look up the account. Raises ValueError if it can't tell.
     """
-    L = main.get_instaloader_instance()
+    L = scraper.get_instaloader_instance()
     user, account = user.strip().lstrip("@").lower(), account.strip().lstrip("@").lower()
     try:
         if account not in _account_ids:
@@ -1427,7 +1420,7 @@ def follows_account(user: str, account: str) -> bool:
     except ValueError:
         raise
     except Exception as e:
-        raise ValueError(f"Could not check who follows @{account}: {main.short_error(e)}") from e
+        raise ValueError(f"Could not check who follows @{account}: {scraper.short_error(e)}") from e
     if res.get("status") != "ok":
         raise ValueError(f"Could not check who follows @{account}.")
     return any(str(u.get("username", "")).lower() == user for u in res.get("users") or [])
@@ -1435,9 +1428,9 @@ def follows_account(user: str, account: str) -> bool:
 
 # ---------------------------------------------------------------- sample data (Figma dialog "Sample data")
 def load_sample_data() -> dict:
-    """The console's made-up coffee shop profile, in memory only: try tables, analysis and export without scraping."""
+    """A made-up coffee shop profile, in memory only: try tables, analysis and export without scraping."""
     global _profiles_cache
-    prof, posts, comm = main.load_demo_data()
+    prof, posts, comm = scraper.load_demo_data()
     username = str(prof.iloc[0]["username"])
     SAMPLE_KEYS.add(key_of("instagram", username))
     _memory[key_of("instagram", username)] = (prof, posts, comm)

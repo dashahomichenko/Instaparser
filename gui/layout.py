@@ -71,7 +71,7 @@ def page_frame(active: str):
 
 
 def sidebar(active: str):
-    with ui.left_drawer(value=True, fixed=True).props(f"width=264 bordered :breakpoint=0").classes(
+    with ui.left_drawer(value=True, fixed=True).props("width=264 bordered :breakpoint=0").classes(
             "bg-[#28232e] px-4 pt-6 pb-5 gap-1 no-wrap").style(f"border-color:{C['line']}"):
         with ui.row().classes("items-center gap-2.5 px-2 pb-4"):
             ui.icon("grid_view", size="18px").classes("text-[#d5d3d6]")

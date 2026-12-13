@@ -5,10 +5,9 @@ OSINT-аналітика коментарів (NetworkX + PyVis):
   • досьє на користувача;
   • перетин аудиторії між постами та найвідданіші коментатори.
 
-Спільне ядро для консолі (main.py, пункт 15) і застосунку. Тут немає мережі й бази:
+Використовується застосунком. Тут немає мережі й бази:
 пошук того самого автора в інших профілях бази — у database.find_author_comments.
 """
-import html
 import math
 import re
 from collections import Counter, defaultdict
@@ -17,7 +16,7 @@ from itertools import combinations
 import networkx as nx
 import pandas as pd
 
-import nlp_engine
+from core import nlp_engine
 
 # Кольори вузлів (ті самі тони, що й у застосунку)
 COLOR_OWNER = "#b80a7f"
@@ -285,32 +284,3 @@ def loyal_commenters(df_comm: pd.DataFrame, owner: str = "", top: int = 15) -> p
 
 
 # ---------------------------------------------------------------- інтерактивний HTML (PyVis)
-def save_graph_html(G: nx.Graph, path: str, title: str = "", max_nodes: int = 300) -> tuple[str, int]:
-    """
-    Зберігає граф як інтерактивну сторінку (vis.js вбудовано, працює без інтернету).
-    Якщо вузлів забагато, лишає max_nodes найзв'язаніших. Повертає (шлях, скільки вузлів показано).
-    """
-    from pyvis.network import Network
-
-    H = G
-    if G.number_of_nodes() > max_nodes:
-        keep = sorted(G.nodes, key=lambda n: (-G.degree(n, weight="weight"), str(n)))[:max_nodes]
-        H = G.subgraph(keep).copy()
-    net = Network(height="92vh", width="100%", directed=H.is_directed(), bgcolor="#201c25",
-                  font_color="#d5d3d6", cdn_resources="in_line")
-    for n, d in H.nodes(data=True):
-        net.add_node(str(n), label=d.get("label", str(n)), title=d.get("title", str(n)), color=d.get("color"),
-                     size=d.get("size", 12), shape=d.get("shape", "dot"))
-    for a, b, d in H.edges(data=True):
-        w = d.get("weight", 1)
-        net.add_edge(str(a), str(b), value=w, title=str(w), color="#5d5566")
-    net.barnes_hut(gravity=-6000, spring_length=140)
-    page = net.generate_html(notebook=False)
-    if title:  # заголовок сторінки та підпис над графом
-        safe = html.escape(title)
-        page = page.replace("<head>", f"<head>\n<title>{safe}</title>", 1).replace(
-            "<body>", f'<body style="margin:0;background:#201c25;font-family:sans-serif">\n'
-                      f'<div style="color:#d5d3d6;padding:10px 14px;font-size:15px">{safe}</div>', 1)
-    with open(path, "w", encoding="utf-8") as f:  # pyvis.write_html пише в кодуванні Windows і падає на кирилиці
-        f.write(page)
-    return path, H.number_of_nodes()

@@ -8,10 +8,10 @@ from datetime import datetime
 
 import pandas as pd
 
-import database
+from core import database
 
 PLATFORM = "threads"
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # У цій теці браузер зберігає вхід у Threads (cookies) — не публікуйте її (вона в .gitignore)
 BROWSER_PROFILE_DIR = os.path.join(BASE_DIR, "threads_browser_profile")
 # Порядок пошуку браузера: Edge (є в Windows), Chrome, а потім власний Chromium від Playwright
@@ -250,17 +250,6 @@ def _import_playwright():
         raise RuntimeError(_INSTALL_HINT)
 
 
-def is_threads_logged_in() -> bool:
-    """Чи збережено вхід у Threads (перевірка без показу вікна)."""
-    sync_playwright = _import_playwright()
-    with sync_playwright() as pw:
-        ctx = _launch_context(pw, headless=True)
-        try:
-            return _is_logged_in(ctx)
-        finally:
-            ctx.close()
-
-
 def has_threads_profile() -> bool:
     """Швидка перевірка наявності файлів браузерного профілю Threads без запуску браузера."""
     if not os.path.isdir(BROWSER_PROFILE_DIR):
@@ -293,53 +282,6 @@ def _enter_pressed() -> bool:
     except ImportError:
         pass
     return False
-
-
-def login_threads_via_browser(timeout_s: int = 300) -> bool:
-    """
-    Відкриває вікно браузера на сторінці входу Threads. Користувач входить сам (програма
-    не бачить і не зберігає пароль). Вхід визначається автоматично; Enter — завершити раніше.
-    Сесія лишається в браузерному профілі.
-    """
-    try:
-        sync_playwright = _import_playwright()
-        print("\n--- ВХІД У THREADS ---")
-        print("Зараз відкриється браузер. Увійдіть через Instagram.")
-        print("Якщо Threads покаже кнопку «Продовжити як ...», натисніть її.")
-        print("Вікно закриється само. Enter = завершити раніше.")
-        logged = False
-        with sync_playwright() as pw:
-            ctx = _launch_context(pw, headless=False)
-            try:
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                page.goto("https://www.threads.com/login", wait_until="domcontentloaded")
-                deadline = time.time() + timeout_s
-                while time.time() < deadline:
-                    if _is_logged_in(ctx):
-                        page.wait_for_timeout(3000)  # даємо сторінці дописати всі cookies
-                        break
-                    if _enter_pressed():
-                        break
-                    try:
-                        page.wait_for_timeout(1000)
-                    except Exception:
-                        break  # вікно закрито вручну
-                logged = _is_logged_in(ctx)
-            except Exception as e:
-                print(f"Під час входу сталася помилка: {e}")
-            finally:
-                try:
-                    ctx.close()
-                except Exception:
-                    pass
-    except RuntimeError as e:
-        print(f"{e}")
-        return False
-    if logged:
-        print("Вхід у Threads збережено. Тепер можна збирати всі пости та відповіді.")
-    else:
-        print("Вхід не знайдено. Спробуйте ще раз.")
-    return logged
 
 
 def _goto(page, url: str, attempts: int = 3, settle_ms: int = 2500):

@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import nlp_engine  # noqa: E402
+from core import nlp_engine  # noqa: E402
 from gui import analytics  # noqa: E402
 
 

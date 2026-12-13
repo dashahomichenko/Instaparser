@@ -11,7 +11,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main  # noqa: E402
+from core import scraper  # noqa: E402
 from gui import service  # noqa: E402
 
 
@@ -38,8 +38,8 @@ def comments(rows) -> pd.DataFrame:
 
 class LargeDownloadTests(StateTestCase):
     def test_console_hook(self):
-        with mock.patch.object(main, "LARGE_DOWNLOAD_ASK", lambda requested, available: 7):
-            self.assertEqual(main.confirm_large_download(None, 5000), 7)
+        with mock.patch.object(scraper, "LARGE_DOWNLOAD_ASK", lambda requested, available: 7):
+            self.assertEqual(scraper.confirm_large_download(None, 5000), 7)
 
     def job(self, **options):
         job = service.ScrapeJob([{"platform": "instagram", "username": "big"}], options)
@@ -125,7 +125,7 @@ class SettingsTests(StateTestCase):
                           "save_videos": True, "export_folder": "D:/reports"})
         s = service.reset_settings()
         self.assertEqual(s["max_posts"], service.DEFAULT_OPTIONS["max_posts"])
-        self.assertEqual(s["large_threshold"], main.LARGE_DOWNLOAD_THRESHOLD)
+        self.assertEqual(s["large_threshold"], scraper.LARGE_DOWNLOAD_THRESHOLD)
         self.assertEqual(service.reports_dir(), service.EXPORT_DIR)
         self.assertTrue(s["warn_anon"])
 
@@ -157,7 +157,7 @@ class FollowCheckTests(StateTestCase):
         super().setUp()
         rows = [{"author": f"user{i}", "comment_text": "want"} for i in range(6)]
         for patcher in (mock.patch.object(service, "_comments_for_post", return_value=("instagram", rows)),
-                        mock.patch.dict(main.CURRENT_SESSION, {"logged_in": True})):
+                        mock.patch.dict(scraper.CURRENT_SESSION, {"logged_in": True})):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -179,7 +179,7 @@ class FollowCheckTests(StateTestCase):
         self.assertEqual(len(r["not_following"]), 3)
 
     def test_needs_sign_in_and_an_instagram_post(self):
-        with mock.patch.dict(main.CURRENT_SESSION, {"logged_in": False}), self.assertRaises(ValueError):
+        with mock.patch.dict(scraper.CURRENT_SESSION, {"logged_in": False}), self.assertRaises(ValueError):
             self.draw(lambda u, a: True)
         with self.assertRaises(ValueError):
             service.giveaway("https://www.threads.com/@x/post/ABC", "", 0, True, False, must_follow="x")
@@ -193,7 +193,7 @@ class FollowCheckTests(StateTestCase):
                    "api/v1/friendships/42/followers/": {"status": "ok", "users": [{"username": "Anna"}]}}
         loader = mock.Mock()
         loader.context.get_iphone_json.side_effect = lambda path, params: answers[path]
-        with mock.patch.object(main, "get_instaloader_instance", return_value=loader), \
+        with mock.patch.object(scraper, "get_instaloader_instance", return_value=loader), \
                 mock.patch.dict(service._account_ids, clear=True):
             self.assertTrue(service.follows_account("@anna", "@Shop"))
             self.assertFalse(service.follows_account("olga", "shop"))

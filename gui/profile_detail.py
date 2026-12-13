@@ -238,7 +238,7 @@ class ProfileDetailView:
                 ("Posts in DB", f"{d['stored_posts']:,}"), ("Comments in DB", f"{d['comments']:,}"),
                 ("Unique comment authors", f"{d['authors']:,}"),
                 ("Last collected here", datetime.fromisoformat(d["last_collected"]).strftime("%b %d, %Y %H:%M")
-                 if d["last_collected"] else "— (console app or earlier)")]
+                 if d["last_collected"] else "— (earlier)")]
         with ui.column().classes("w-full gap-3"):
             for k, v in rows:
                 with ui.row().classes("w-full gap-4 no-wrap"):

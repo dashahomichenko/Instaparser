@@ -296,7 +296,7 @@ class ProfilesView:
                 badge(d["status"], d["status_tone"])
                 when = datetime.fromisoformat(d["last_collected"]).strftime("%b %d, %H:%M") \
                     if d["last_collected"] else None
-                text = f"Last collected {when}" if when else "Collected earlier (console app or before history)"
+                text = f"Last collected {when}" if when else "Collected earlier"
                 if d["run_time"]:
                     text += f" · took {service.clock(d['run_time'])}"
                 ui.label(text).classes("text-[13px] text-[#aaa7ae]")

@@ -220,7 +220,7 @@ class BatchView:
         self.files_panel.refresh()
 
     async def instagram_precheck(self, accounts: list[dict]) -> bool:
-        """Figma dialog "Batch pre-check": like the console, one request to see if Instagram accepts the session."""
+        """Figma dialog "Batch pre-check": one request to see if Instagram accepts the session."""
         if not any(a["platform"] == "instagram" for a in accounts):
             return True
         try:

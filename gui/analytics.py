@@ -8,7 +8,7 @@ from datetime import datetime
 
 import pandas as pd
 
-import nlp_engine
+from core import nlp_engine
 
 _UK_ONLY = set("іїєґІЇЄҐ")
 _RU_ONLY = set("ыэъёЫЭЪЁ")
@@ -109,8 +109,8 @@ def parse_post_url(text: str) -> tuple[str | None, str]:
     return None, ""
 
 
-# The giveaway rules and draw live in the shared core (giveaway.py), also used by the console menu
-from giveaway import draw_winner, giveaway_pool, looks_like_bot  # noqa: E402,F401
+# The giveaway rules and draw live in core/giveaway.py
+from core.giveaway import draw_winner, giveaway_pool, looks_like_bot  # noqa: E402,F401
 
 
 # ---------------------------------------------------------------- sign-in, import, batch, text analysis
@@ -140,7 +140,7 @@ _IMPORT_COLUMNS = {
 def normalize_import_frame(raw: pd.DataFrame, default_shortcode: str) -> pd.DataFrame:
     """
     Maps the columns of an imported comments file to shortcode / author / comment_text
-    (same names the console import accepts). Missing post codes get `default_shortcode`.
+    (column names like comment_text / author / shortcode). Missing post codes get `default_shortcode`.
     """
     if raw is None or raw.empty:
         return pd.DataFrame(columns=["shortcode", "author", "comment_text"])
@@ -165,7 +165,7 @@ def normalize_import_frame(raw: pd.DataFrame, default_shortcode: str) -> pd.Data
 
 
 def batch_key(platform: str, username: str) -> str:
-    """Key of an account in batch_progress.json (Instagram keeps the plain username, as in the console)."""
+    """Key of an account in batch_progress.json (Instagram keeps the plain username)."""
     return username if platform == "instagram" else f"{platform}:{username}"
 
 
@@ -173,7 +173,7 @@ def analyze_texts(texts, top_lemmas: int = 25, top_pairs: int = 15, top_mentions
                   cloud_size: int = 100, progress: dict | None = None) -> dict:
     """
     One pass over the texts: lemma and word-pair (bigram) frequencies and @mentions,
-    with the same lemmatizer and stopwords as the console analysis.
+    with the lemmatizer and stopwords from core/nlp_engine.py.
     """
     words, mentions = Counter(), Counter()
     pairs = nlp_engine.PhraseCounter()  # counted by lemma, shown as people wrote them

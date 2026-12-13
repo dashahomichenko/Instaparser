@@ -1,114 +1,86 @@
 Instaparser
 
-Instaparser is a Python console application created for parsing and organizing public information from Instagram, including profile descriptions (bio), post captions, and comments. It automatically stores collected data in a PostgreSQL database (running in Docker) and exports structured reports into .docx, .pdf, .xlsx, and .csv files.
+Instaparser is a Python desktop app for collecting public information from Instagram and Threads: profile bio,
+post captions and comments. It saves everything to a PostgreSQL database and exports reports to .docx, .pdf,
+.xlsx and .csv. The interface is made with NiceGUI, in Python only.
 
 Features
 
-Profile & Post Parsing: Extracts profile metadata (username, full name, bio, followers count) and all available post captions and metrics by profile URL.
+Profile & post parsing: username, name, bio, followers, post captions, likes and comments, by link or username.
 
-Comments Collection & File Import: Fetches available public comments or imports pre-collected comments from .csv, .xlsx, or .json files without requiring an Instagram login.
+Threads support: uses a real browser (Playwright with Microsoft Edge or Google Chrome), so no API key is needed.
+Sign in once in the browser window; the session stays in threads_browser_profile/ (private, git-ignored).
 
-Threads Support: Collects the text of a Threads profile (bio), its posts and the replies under them, in the same tables and export formats as Instagram. It runs a real browser (Playwright with the installed Microsoft Edge or Google Chrome) and reads the data the page loads, so no Threads API key is needed. Without logging in, Threads shows only the latest few posts; for a full collection choose "Threads login" in the menu, sign in once in the opened browser window (your password is never seen by the program) and the session is kept in the threads_browser_profile/ folder (keep it private, it is git-ignored). Threads data is stored in separate tables (threads_profiles, threads_posts, threads_comments); photos and videos are not downloaded for Threads. Paste a threads.com / threads.net profile link, or a bare username and pick the platform.
+Comment import: load comments from a .csv, .xlsx or .json file without signing in.
 
-Linguistic Analysis (nlp_engine.py): Cleans texts (links, emoji, special characters), extracts @mentions, lemmatizes Ukrainian words with Pymorphy3 (замовила / замовлю -> замовити), removes stop-words, counts the most frequent lemmas and bigrams and draws a word cloud (PNG).
+Batch mode: several accounts in one queue, with export for each account. Progress is saved, so a stopped batch
+continues where it stopped.
 
-Okapi BM25 Search: Ranks the collected comments by relevance to a search query (lemmatized corpus, BM25 Score column). Search the open profile, several chosen profiles, or every profile in the database at once. Lemmas are cached on disk in `search_cache/`, so only the first search over many profiles takes a minute; later ones are ready in seconds.
+Text analysis: top lemmas (Ukrainian words in their base form, with Pymorphy3), word pairs, @mentions and a word cloud.
 
-OSINT Analytics (osint.py, NetworkX + PyVis): a mention graph of who tags whom in the comments, with the most tagged accounts, communities, mutual tags and suspicious signs (accounts tagging 10+ people, the same long text from several accounts, usernames with long digit runs); a "posts → key lemmas" map (TF-IDF); a dossier on any commenter (activity, posts, mentions, favourite words, and the other saved profiles they comment on); and the audience overlap between posts. Graphs are saved as interactive HTML pages that work offline.
+BM25 search: finds comments by words in any word form, in one profile, several profiles or all of them.
 
-Giveaway (giveaway.py): picks winners among the comments of one post or of the whole profile. Rules: a required word, a minimum number of tagged friends, one chance per person, a bot filter and excluded accounts (the profile owner is excluded automatically). The draw is reproducible from its seed, so the result can be checked; reserve winners can be drawn, and the rules, winners and participant list are saved to Excel.
+Mention graph: who @mentions whom in the comments, saved as PNG.
 
-Multi-Format Export: Exports structured data into Word (.docx), PDF (.pdf), Excel (.xlsx with 3 separate sheets), and CSV (.csv) into any chosen folder.
+Giveaway: picks a winner among the comments of a post, with rules (required word, tagged friends, bot filter,
+excluded accounts). It can also check that the winner follows an account (needs Instagram sign-in).
 
-PostgreSQL Integration (Optional): Automatically saves profiles, posts, and comments tables to a PostgreSQL Docker container on port 5433.
+Export: Word, PDF, Excel (3 sheets) and CSV.
 
-Standalone Mode: Works smoothly on any device even without a database connection (all tables remain accessible in memory for viewing and file export).
+Database: profiles, posts and comments are saved to PostgreSQL. Without the database the app still works,
+the data stays in memory.
 
-1. Prerequisites & Installation
+1. Installation
 
-Make sure you have Python 3.12 installed on your computer.
-
-Open your terminal (Command Prompt, PowerShell, or VS Code Terminal) and install the required libraries using the following command:
+You need Python 3.12. Install the libraries:
 
 py -3.12 -m pip install -r requirements.txt
 
+2. Database (optional)
 
-2. Database Setup (PostgreSQL in Docker)
+The app uses a PostgreSQL database named instagram_nlp on port 5433. The easiest way: click the database status
+in the bottom left corner of the app. It starts Docker Desktop and the container (and creates it the first time).
+Without Docker (Windows) it offers to download PostgreSQL (about 24 MB) into postgres_local/.
 
-The application connects to a PostgreSQL database named instagram_nlp running on port 5433.
-
-First-time setup (create and start the container):
-
-Make sure Docker Desktop is running, then execute this command in your terminal:
+Or create the Docker container yourself:
 
 docker run --name instagram_postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=instagram_nlp -p 5433:5432 -v instagram_pgdata:/var/lib/postgresql/data -d postgres:16
 
-
-Starting an existing container:
-
-If you have already created the container earlier, simply start it via Docker Desktop or run:
+and later start it with:
 
 docker start instagram_postgres
 
-
-Note: Running the database is optional. If Docker is not installed or the container is stopped, the app will still work normally in standalone mode and allow you to view tables and export .docx, .pdf, .xlsx, and .csv files.
-
-3. How to Start the App
-
-Desktop app:
+3. Start the app
 
 py -3.12 app.py
 
-It opens in its own window. To use it in a browser tab instead, run py -3.12 app.py --browser and open http://localhost:8080.
-The database status in the bottom left corner is a button while the database is offline: it starts Docker Desktop and the
-container (creating it the first time, so step 2 above is optional), then saves what was collected while offline.
-Without Docker (Windows), it offers to download PostgreSQL (about 24 MB) into postgres_local/ and runs it from there;
-the app starts it again on later launches. That database is separate from the Docker one.
-Screens: Home (scraping and the Giveaway picker), Profiles, profile pages (posts with comments, export, comment import),
-Batch Mode (queue with per-account export, resumes where it stopped), Text Analysis, BM25 Search, Mention Graph
-(who @mentions whom, saved as PNG), Database (table sizes and recent runs), Settings and Sign in.
-Sign in opens a browser window for Instagram + Threads, or takes an Instagram sessionid; sessions saved by the
-console app are picked up too. Settings opens from the account card at the bottom of the sidebar.
-The giveaway can require the winner to follow an account: this needs Instagram sign-in and checks each drawn person.
-"Sample data" on Home loads a made-up profile kept in memory only, to try the app without scraping.
+It opens in its own window. To use it in a browser tab instead: py -3.12 app.py --browser and open http://localhost:8080.
 
-Console app:
+Screens: Home (scraping and the giveaway), Profiles, profile page, Batch mode, Text analysis, BM25 search,
+Mention graph, Database, Settings and Sign in. "Sample data" on Home loads a made-up profile to try the app
+without scraping.
 
-py -3.12 main.py
+4. Tests
 
+py -3.12 -m unittest
 
-Interactive Console Menu (after a profile is loaded):
+5. Project structure
 
-1 — Display the comments table.
+app.py          starts the app
+gui/            app screens (one file per page) and service.py, which connects them to core/
+core/           everything that is not the interface:
+  scraper.py         Instagram scraping, sign-in session, export
+  threads_parser.py  Threads scraping
+  database.py        PostgreSQL tables
+  db_launcher.py     starts the database (Docker or the local copy)
+  db_portable.py     downloads and runs the local PostgreSQL copy
+  nlp_engine.py      text cleaning, lemmas, word pairs, word cloud
+  corpus_search.py   BM25 search over many profiles
+  osint.py           mention graph and other comment analytics
+  giveaway.py        giveaway rules and draw
+tests/          unit tests
 
-2 — Display the profile & bio table.
+Created while running (all git-ignored): gui_state.json, instagram_session.json, threads_browser_profile/,
+media/, exports/, search_cache/, batch_progress.json, postgres_local/.
 
-3 — Display the posts & captions table.
-
-4 — Display posts together with their comments.
-
-5 — Export to .xlsx / .csv, .docx or .pdf (with folder selection).
-
-6 — Collect another profile (checks the database first).
-
-7 — Import comments from a file (.csv, .xlsx, .json) without logging in.
-
-8 — Instagram login via cookies (sessionid) or a session file.
-
-9 — Batch mode: several accounts in one queue.
-
-10 — Collection settings (comment limit, photos/videos).
-
-11 — Threads login (opens a browser window).
-
-12 — Linguistic analysis: top lemmas, bigrams, @mentions, word cloud.
-
-13 — BM25 search over comments: in the open profile, in all profiles (`a`) or in profiles listed by name.
-
-14 — Open a profile from the PostgreSQL database.
-
-15 — OSINT analytics: mention graph, posts → key lemmas map, user dossier, audience overlap.
-
-16 — Giveaway: draw winners among the comments.
-
-0 — Exit.
+The old console version (py -3.12 main.py with the numbered menu) is kept on the terminal branch.

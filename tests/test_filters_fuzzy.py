@@ -8,8 +8,8 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import giveaway  # noqa: E402
-import nlp_engine  # noqa: E402
+from core import giveaway  # noqa: E402
+from core import nlp_engine  # noqa: E402
 
 
 class BotCheckTests(unittest.TestCase):

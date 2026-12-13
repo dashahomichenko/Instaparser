@@ -9,8 +9,7 @@ import subprocess
 import sys
 import time
 
-import database
-import db_portable
+from core import database, db_portable
 
 CONTAINER = "instagram_postgres"
 DEFAULT_URL = "postgresql+psycopg2://postgres:postgres@localhost:5433/instagram_nlp"

@@ -158,7 +158,7 @@ class HomeView:
         return exp
 
     async def sample_data(self):
-        """Figma dialog "Sample data": the console's made-up coffee shop profile, kept in memory only."""
+        """Figma dialog "Sample data": a made-up coffee shop profile, kept in memory only."""
         dialog = notice("Demo", "Try it with sample data?",
                         "Loads a made-up coffee shop profile with 2 posts and 4 comments, so you can try tables, "
                         "analysis and export without waiting.",

@@ -1,5 +1,4 @@
 import os
-import re
 import pandas as pd
 from sqlalchemy import create_engine, text
 
@@ -289,41 +288,6 @@ def fetch_profile_from_db(username: str, db_url: str = DEFAULT_DB_URL, platform:
             return df_prof, df_posts, df_comm
     except Exception as e:
         print(f"Помилка читання з БД: {e}")
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-
-
-def load_all_from_postgres(platform: str = "instagram", db_url: str = DEFAULT_DB_URL):
-    """Завантажує всі наявні дані з БД для instagram, threads або 'all'."""
-    if not is_postgres_available(db_url):
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-    init_db(db_url)
-
-    platforms = list(PLATFORM_PREFIX.keys()) if platform == "all" else [platform]
-    profs, posts, comms = [], [], []
-    try:
-        engine = get_engine(db_url)
-        with engine.connect() as conn:
-            for plat in platforms:
-                t = _tables(plat)
-                df_p = pd.read_sql(f"SELECT * FROM {t['profiles']} ORDER BY username", conn)
-                df_ps = pd.read_sql(f"SELECT * FROM {t['posts']} ORDER BY post_date DESC NULLS LAST, shortcode DESC", conn)
-                df_c = pd.read_sql(f"SELECT id, shortcode, author, comment_text FROM {t['comments']} ORDER BY id", conn)
-                if not df_p.empty:
-                    df_p["platform"] = plat
-                if not df_ps.empty:
-                    df_ps["platform"] = plat
-                if not df_c.empty:
-                    df_c["platform"] = plat
-                profs.append(df_p)
-                posts.append(df_ps)
-                comms.append(df_c)
-        return (
-            pd.concat(profs, ignore_index=True) if profs else pd.DataFrame(),
-            pd.concat(posts, ignore_index=True) if posts else pd.DataFrame(),
-            pd.concat(comms, ignore_index=True) if comms else pd.DataFrame(),
-        )
-    except Exception as e:
-        print(f"Помилка читання всієї БД: {e}")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 

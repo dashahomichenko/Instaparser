@@ -1,15 +1,14 @@
-"""Unit tests for the OSINT analytics (osint.py) and the giveaway module (giveaway.py)."""
+"""Unit tests for the OSINT analytics (core/osint.py) and the giveaway module (core/giveaway.py)."""
 import os
 import sys
-import tempfile
 import unittest
 
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import giveaway  # noqa: E402
-import osint  # noqa: E402
+from core import giveaway  # noqa: E402
+from core import osint  # noqa: E402
 
 COMMENTS = pd.DataFrame([
     # shortcode, author, text
@@ -111,16 +110,6 @@ class KeywordMapTests(unittest.TestCase):
         posts = [n for n in G if n.startswith("post:")]
         self.assertEqual(posts, ["post:P2"])
         self.assertTrue(any(n.startswith("lemma:") for n in G))
-
-    def test_html_is_utf8_and_trimmed(self):
-        G = osint.build_mention_graph(COMMENTS, owner="owner")
-        with tempfile.TemporaryDirectory() as tmp:
-            path, shown = osint.save_graph_html(G, os.path.join(tmp, "g.html"), "Граф згадок", max_nodes=5)
-            with open(path, encoding="utf-8") as f:
-                page = f.read()
-        self.assertEqual(shown, 5)
-        self.assertIn("<title>Граф згадок</title>", page)
-        self.assertIn("vis-network", page)  # library embedded: works offline
 
 
 class GiveawayTests(unittest.TestCase):

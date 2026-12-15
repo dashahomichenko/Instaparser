@@ -90,3 +90,6 @@ Created while running (all git-ignored): gui_state.json, instagram_session.json,
 media/, exports/, search_cache/, batch_progress.json, postgres_local/.
 
 The old console version (py -3.12 main.py with the numbered menu) is kept on the terminal branch.
+
+More detail: docs/GUIDE.md explains every folder, rule and formula in the code,
+and docs/BUILD.md shows how to build Instaparser.exe.

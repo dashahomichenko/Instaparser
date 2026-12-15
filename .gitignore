@@ -24,3 +24,9 @@ exports/
 
 postgres_local/
 search_cache/
+
+# PyInstaller build output (docs/BUILD.md)
+build/
+dist/
+*.spec
+instaparser_log.txt

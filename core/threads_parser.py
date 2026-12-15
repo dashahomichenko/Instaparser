@@ -9,9 +9,10 @@ from datetime import datetime
 import pandas as pd
 
 from core import database
+from core.paths import APP_DIR
 
 PLATFORM = "threads"
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = APP_DIR
 # У цій теці браузер зберігає вхід у Threads (cookies) — не публікуйте її (вона в .gitignore)
 BROWSER_PROFILE_DIR = os.path.join(BASE_DIR, "threads_browser_profile")
 # Порядок пошуку браузера: Edge (є в Windows), Chrome, а потім власний Chromium від Playwright

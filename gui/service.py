@@ -30,8 +30,10 @@ from core import giveaway as giveaway_core  # noqa: E402
 
 from gui import analytics  # noqa: E402
 
-STATE_FILE = os.path.join(BASE_DIR, "gui_state.json")
-EXPORT_DIR = os.path.join(BASE_DIR, "exports")
+from core.paths import APP_DIR  # noqa: E402  (after the sys.path line above)
+
+STATE_FILE = os.path.join(APP_DIR, "gui_state.json")
+EXPORT_DIR = os.path.join(APP_DIR, "exports")
 PLATFORMS = ("instagram", "threads")
 
 

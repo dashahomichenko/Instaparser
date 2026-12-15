@@ -23,9 +23,10 @@ if hasattr(sys.stderr, "reconfigure"):
         pass
 
 from core import database, threads_parser
+from core.paths import APP_DIR
 
 # Кешування сесії Instagram на диску для автоматичного входу без повторного введення
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # папка проєкту
+ROOT_DIR = APP_DIR  # папка проєкту (або папка з .exe)
 SESSION_CACHE_FILE = os.path.join(ROOT_DIR, "instagram_session.json")
 
 # Глобальний стан сесії

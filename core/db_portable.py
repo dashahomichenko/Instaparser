@@ -16,6 +16,8 @@ import zipfile
 
 import psycopg2
 
+from core.paths import APP_DIR
+
 VERSION = "16.16.0"
 URL = ("https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-windows-amd64/"
        f"{VERSION}/embedded-postgres-binaries-windows-amd64-{VERSION}.jar")
@@ -23,7 +25,7 @@ SHA256 = "f9244f7a47415f8b777b6113b59209033de598965340926d992a70dcf3f557ad"
 SIZE_MB = 24
 PORT = 5433
 
-ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "postgres_local")
+ROOT = os.path.join(APP_DIR, "postgres_local")
 BIN_ROOT = os.path.join(ROOT, "pg")
 DATA = os.path.join(ROOT, "data")
 LOG_FILE = os.path.join(ROOT, "server.log")

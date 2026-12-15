@@ -15,8 +15,9 @@ import re
 import pandas as pd
 
 from core import database, nlp_engine
+from core.paths import APP_DIR
 
-CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "search_cache")
+CACHE_DIR = os.path.join(APP_DIR, "search_cache")
 
 
 def _cache_path(platform: str, profile: str) -> str:

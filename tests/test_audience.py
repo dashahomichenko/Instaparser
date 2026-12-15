@@ -117,6 +117,19 @@ class GiveawayWinnersTests(StateTestCase):
         self.assertEqual(len(sheets["Participants"]), 8)
         self.assertIn("s", sheets["Rules"]["value"].astype(str).tolist())
 
+    def test_giveaway_excel_keeps_formula_like_comments_as_text(self):
+        import openpyxl
+        r = self.draw(count=1, seed="s")
+        r["pool"] = r["pool"] + [{"author": "eq_fan", "comment_text": "=)) хочу виграти"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = service.save_giveaway(r, tmp)
+            book = openpyxl.load_workbook(path)
+            formulas = [c.value for ws in book.worksheets for row in ws.iter_rows() for c in row if c.data_type == "f"]
+            book.close()
+            texts = pd.read_excel(path, sheet_name="Participants")["comment_text"].tolist()
+        self.assertEqual(formulas, [])
+        self.assertIn("=)) хочу виграти", texts)
+
 
 if __name__ == "__main__":
     unittest.main()

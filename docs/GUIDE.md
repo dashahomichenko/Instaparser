@@ -68,7 +68,7 @@ Instaparser/
 │   ├── database_page.py   /database    database status and table sizes
 │   └── settings.py        /settings    accounts and default limits
 │
-├── tests/                 117 automatic checks (py -3.12 -m unittest)
+├── tests/                 119 automatic checks (py -3.12 -m unittest)
 └── docs/                  this guide and the build guide
 ```
 
@@ -222,11 +222,11 @@ are blocked to save time (`_block_heavy`, line 201).
 | Replies | **3** posts open at the same time (`REPLY_TABS`) |
 | Long pause | every **40** posts, wait 10–20 s |
 
-### Export: `export_data`, [core/scraper.py:1055](../core/scraper.py#L1055)
+### Export: `export_data`, [core/scraper.py:1084](../core/scraper.py#L1084)
 
 | Format | How | Detail |
 |---|---|---|
-| Excel + CSV | pandas + openpyxl | 3 sheets: Profile, Posts, Comments. Invisible control characters and time zones are removed first, because Excel files can't hold them (`_sanitize_df_for_excel`, line 1039). **Known gap:** text that starts with `=` is *not* protected, so openpyxl saves it as a formula (see §12) |
+| Excel + CSV | pandas + openpyxl | 3 sheets: Profile, Posts, Comments. Invisible control characters and time zones are removed first, because Excel files can't hold them (`_sanitize_df_for_excel`, line 1068). **Formula safety:** openpyxl saves any text starting with `=` as a formula, so a comment like `=)) дякую` broke the file. `keep_text_in_excel` (line 1039) turns those cells back into plain text, unchanged. In CSV, text Excel would run as a formula (`=…`, or `+ - @` with a function call like `@SUM(…)`) gets a `'` in front (`protect_csv_formulas`, line 1057); `@anna дякую` and `+380…` stay as they are. The giveaway Excel report uses the same protection |
 | Word | python-docx | each post: photo first, then caption, then comments |
 | PDF | docx2pdf | makes the Word file, then lets **Microsoft Word** convert it. That's why PDF takes 25–35 s and needs Word installed |
 
@@ -495,7 +495,7 @@ scraped and has no Instagram link, because the real account of that name is some
 ```powershell
 py -3.12 -m unittest
 ```
-runs all **117** checks in about 5 seconds. They never touch Instagram, your database or your
+runs all **119** checks in about 5 seconds. They never touch Instagram, your database or your
 settings: network and database calls are replaced with fakes (`unittest.mock`).
 
 | File | What it checks |
@@ -504,9 +504,9 @@ settings: network and database calls are replaced with fakes (`unittest.mock`).
 | `test_filters_fuzzy.py` | each bot check, filler words, word pairs, typo search, edit distance |
 | `test_stats_language.py` | which languages are counted, English plurals |
 | `test_osint_giveaway.py` | graph weights, communities, tag farms, Jaccard, TF-IDF, the draw |
-| `test_audience.py` | Audience page data, dossier across profiles, several winners, Excel |
+| `test_audience.py` | Audience page data, dossier across profiles, several winners, giveaway Excel (formula-like text stays text) |
 | `test_gui_analytics.py` | language detection, comments per month, URLs, cookies, file import |
-| `test_instaparser.py` | export (photo before caption, Excel formula safety), error types, retries, sessions, batch exports |
+| `test_instaparser.py` | export (photo before caption, control characters, formula-like text in Excel and CSV), error types, retries, sessions, batch exports |
 | `test_db_launcher.py` | Docker / portable database start, asking before download, bad download rejected |
 | `test_app_pages.py` | big-download question, settings, sample data, follow check, Database page |
 
@@ -522,14 +522,12 @@ Worth fixing in the course work before you hand it in, because the teacher may o
 2. **Section 3.3** says the mention graph and topic map *can be exported to standalone HTML files with
    PyVis*. The app doesn't do that. The graph is drawn inside the app with ECharts and exported as
    **PNG**. PyVis isn't used anywhere.
-3. **Section 3.2** says spreadsheet values are cleaned of *formula prefixes*. They are cleaned of
-   invisible control characters only. A comment that starts with `=` (like `=)) дякую`) is saved
-   by openpyxl as a formula, and Excel then shows an error or offers to repair the file. Your database
-   has 7 such comments. Either the code gets the protection, or the sentence goes.
+3. **Section 4.1** says 117 tests. There are now **119**: two were added for the formula protection
+   that section 3.2 describes (it was missing from the code and is fixed now).
 4. Everything else matches: the formulas and constants (k1 = 1.5, b = 0.75, ε = 0.25, edit distance
    1/2, Louvain, TF-IDF, Jaccard), the 6 bot checks, the 1000-post question, the 200-post pause, the
    Threads pauses (0.9–1.7 s, 3 tabs, every 40 posts), the 500,000-word cache, 6 apostrophe kinds,
-   the database tables, and 117 tests.
+   the database tables, and the formula protection in Excel and CSV.
 
 ---
 

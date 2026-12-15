@@ -1653,5 +1653,6 @@ def save_giveaway(result: dict, folder: str | None = None) -> str:
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         for sheet, df in giveaway_core.result_tables(r["pool"], r["winners"], rules).items():
             scraper._sanitize_df_for_excel(df).to_excel(writer, sheet_name=sheet, index=False)
+        scraper.keep_text_in_excel(writer.book)
     add_recent("file", os.path.basename(path), "neutral", "FILE", path)
     return os.path.abspath(path)

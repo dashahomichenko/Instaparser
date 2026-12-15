@@ -1036,6 +1036,35 @@ def _add_picture(doc, path: str, width_cm: float):
             pass
 
 
+def keep_text_in_excel(book):
+    """
+    openpyxl зберігає кожен рядок, що починається з «=», як формулу: коментар «=)) дякую» ламав файл
+    (Excel показував помилку або пропонував «відновити» книгу). Тут такі клітинки знову стають текстом,
+    і текст лишається точно таким, як його написали.
+    """
+    for ws in book.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+
+
+# Для CSV: Excel виконує як формулу текст, що починається з «=», а також «+ - @» разом із викликом функції
+# («+HYPERLINK(...)», «@SUM(...)»). Перед таким текстом ставимо «'», і Excel показує його як текст.
+_CSV_FORMULA_RE = re.compile(r"^\s*(=|[+\-@].*\()", re.S)
+
+
+def protect_csv_formulas(df: pd.DataFrame) -> pd.DataFrame:
+    """Копія df, де текст, який Excel прийняв би за формулу, починається з «'»."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for col in out.columns:
+        if pd.api.types.is_string_dtype(out[col]) or out[col].dtype == object:
+            out[col] = out[col].map(lambda v: "'" + v if isinstance(v, str) and _CSV_FORMULA_RE.match(v) else v)
+    return out
+
+
 def _sanitize_df_for_excel(df: pd.DataFrame) -> pd.DataFrame:
     """Очищує DataFrame від XML-небезпечних символів та часових поясів перед експортом у Excel."""
     if df is None or df.empty:
@@ -1077,6 +1106,7 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
             s_prof.to_excel(writer, index=False, sheet_name="Профіль")
             s_posts.to_excel(writer, index=False, sheet_name="Пости")
             s_comm.to_excel(writer, index=False, sheet_name="Коментарі")
+            keep_text_in_excel(writer.book)
 
             for sheet_name in writer.sheets:
                 worksheet = writer.sheets[sheet_name]
@@ -1088,9 +1118,9 @@ def export_data(df_prof: pd.DataFrame, df_posts: pd.DataFrame, df_comm: pd.DataF
         prof_csv = os.path.join(folder, f"profiles_{stem}.csv")
         posts_csv = os.path.join(folder, f"posts_{stem}.csv")
         comm_csv = os.path.join(folder, f"comments_{stem}.csv")
-        s_prof.to_csv(prof_csv, index=False, encoding="utf-8-sig")
-        s_posts.to_csv(posts_csv, index=False, encoding="utf-8-sig")
-        s_comm.to_csv(comm_csv, index=False, encoding="utf-8-sig")
+        protect_csv_formulas(s_prof).to_csv(prof_csv, index=False, encoding="utf-8-sig")
+        protect_csv_formulas(s_posts).to_csv(posts_csv, index=False, encoding="utf-8-sig")
+        protect_csv_formulas(s_comm).to_csv(comm_csv, index=False, encoding="utf-8-sig")
         created_files.extend([excel_path, prof_csv, posts_csv, comm_csv])
         print(f"Таблиці збережено у теку: {os.path.abspath(folder)}")
 

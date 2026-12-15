@@ -92,6 +92,28 @@ class ReviewFixesTests(unittest.TestCase):
             for fp in files:
                 self.assertTrue(os.path.exists(fp))
 
+    def test_text_that_looks_like_a_formula_stays_text(self):
+        import openpyxl
+        texts = ["=)) дякую", "=HYPERLINK(\"http://x\",\"click\")", "+380 67 123", "@anna так", "- ок",
+                 "@SUM(1,2)", "звичайний"]
+        with tempfile.TemporaryDirectory() as tmp:
+            df_p = pd.DataFrame([{"username": "u1", "full_name": "=Name", "bio": "", "followers": 1, "posts_count": 1,
+                                  "profile_url": "https://www.instagram.com/u1/"}])
+            df_ps = pd.DataFrame([{"username": "u1", "shortcode": "SC1", "post_caption": "=)", "likes": 1,
+                                   "comments_count": len(texts), "post_url": "https://www.instagram.com/p/SC1/"}])
+            df_c = pd.DataFrame([{"shortcode": "SC1", "author": f"a{i}", "comment_text": t} for i, t in enumerate(texts)])
+            files = scraper.export_data(df_p, df_ps, df_c, fmt="1", folder=tmp)
+            xlsx = next(f for f in files if f.endswith(".xlsx"))
+            book = openpyxl.load_workbook(xlsx)
+            cells = [c for ws in book.worksheets for row in ws.iter_rows() for c in row]
+            book.close()
+            self.assertFalse([c.value for c in cells if c.data_type == "f"])  # no formulas at all
+            self.assertEqual(pd.read_excel(xlsx, sheet_name=2)["comment_text"].tolist(), texts)  # text unchanged
+            csv = next(f for f in files if os.path.basename(f).startswith("comments_"))
+            self.assertEqual(pd.read_csv(csv)["comment_text"].tolist(),
+                             ["'=)) дякую", "'=HYPERLINK(\"http://x\",\"click\")", "+380 67 123", "@anna так", "- ок",
+                              "'@SUM(1,2)", "звичайний"])
+
     def test_standalone_empty_fallback_no_keyerror(self):
         with mock.patch.object(database, "fetch_profile_from_db", return_value=(pd.DataFrame(), pd.DataFrame(), pd.DataFrame())), \
              mock.patch.object(database, "save_to_postgres", return_value=(False, "offline")), \

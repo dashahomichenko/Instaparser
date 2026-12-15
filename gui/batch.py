@@ -106,9 +106,11 @@ class BatchView:
             self.comments = ui.number("Comments per post", value=o["comments_per_post"], min=1,
                                       max=5000, step=10, precision=0).props("outlined dark color=accent").classes(
                 "w-full")
+            is_ig = service.STATE["platform"] != "threads"
             self.photos = ui.switch("Download avatars and post photos", value=o["save_photos"]).props("color=accent")
+            self.photos.set_visibility(is_ig)
             self.videos = ui.switch("Download videos too", value=o["save_videos"]).props("color=accent")
-            self.videos.bind_visibility_from(self.photos, "value")
+            self.videos.bind_visibility_from(self.photos, "value", lambda v: is_ig and bool(v))
         with ui.column().classes("w-full gap-2.5"):
             label_caps("3 · Export for each account")
             self.fmt = ui.radio(FORMATS, value=o["export_fmt"], on_change=self.update_skip).props(

@@ -136,7 +136,8 @@ class HomeView:
         exp, self.cap1, body = self.step_panel(1, "Add usernames", expanded)
         with body:
             ui.label("Separate with commas or upload a .txt file.").classes("text-[13px] text-[#aaa7ae]")
-            self.input = ui.input(placeholder="@dyvo, @kvitka.ua …").props(
+            placeholder = "@silpoua, threads.com/@u24.gov.ua …" if self.platform == "threads" else "@dyvo, @kvitka.ua …"
+            self.input = ui.input(placeholder=placeholder).props(
                 "outlined dense dark color=accent").classes("w-full").on("keydown.enter", self.add_from_input)
             with self.input.add_slot("prepend"):
                 ui.icon("person_outline", size="18px")
@@ -277,13 +278,15 @@ class HomeView:
                         "outlined dense dark color=accent").classes("w-full")
                     self.opt_comments.bind_visibility_from(self.opt_mode, "value", lambda v: v == "all")
             with ui.column().classes("gap-0"):
+                is_ig = self.platform != "threads"
                 self.opt_skip = ui.switch("Skip profiles already in the database",
                                           value=opts["skip_in_db"]).props("color=accent")
                 self.opt_photos = ui.checkbox("Save photos for report", value=opts["save_photos"]).props(
                     "color=accent")
+                self.opt_photos.set_visibility(is_ig)
                 self.opt_videos = ui.switch("Download videos too",
                                             value=opts["save_videos"]).props("color=accent")
-                self.opt_videos.bind_visibility_from(self.opt_photos, "value")
+                self.opt_videos.bind_visibility_from(self.opt_photos, "value", lambda v: is_ig and bool(v))
 
             with ui.column().classes("w-full gap-2 p-3.5 rounded bg-[#332d3b]"):
                 with ui.row().classes("w-full justify-between no-wrap gap-4"):

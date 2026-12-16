@@ -209,9 +209,11 @@ class AudienceView:
                 ui.label("No posts with text yet.").classes("text-[13px] text-[#aaa7ae]")
             for r in rows:
                 with ui.row().classes("w-full gap-4 py-2.5 no-wrap items-start border-b border-[#3a3340]"):
-                    with ui.column().classes("w-36 shrink-0 gap-0"):
+                    with ui.column().classes("w-36 shrink-0 min-w-0 overflow-hidden gap-0"):
                         ui.label(date_text(r["date"])).classes("text-[13px]")
-                        ui.label(r["shortcode"]).classes("text-[11px] font-mono text-[#aaa7ae] truncate")
+                        # Threads codes are long: cut them with "…" inside the column, full code on hover
+                        ui.label(r["shortcode"]).classes(
+                            "w-full text-[11px] font-mono text-[#aaa7ae] truncate").tooltip(r["shortcode"])
                     with ui.column().classes("flex-1 min-w-0 gap-1.5"):
                         with ui.row().classes("gap-1.5"):
                             for w in r["lemmas"]:

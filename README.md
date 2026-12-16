@@ -70,7 +70,7 @@ docker start instagram_postgres
 
 py -3.12 app.py
 
-It opens in its own window. To use it in a browser tab instead: py -3.12 app.py --browser and open http://localhost:8080.
+It opens in its own window.
 
 Or start the console version:
 

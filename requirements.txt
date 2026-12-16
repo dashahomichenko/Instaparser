@@ -13,6 +13,3 @@ matplotlib>=3.8.0
 networkx>=3.0
 pyvis>=0.3.2  # console version: graphs as HTML pages
 
-# Desktop app (py -3.12 app.py)
-nicegui>=4.0
-pywebview>=5.0

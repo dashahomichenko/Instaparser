@@ -1,8 +1,18 @@
 Instaparser
 
-Instaparser is a Python desktop app for collecting public information from Instagram and Threads: profile bio,
-post captions and comments. It saves everything to a PostgreSQL database and exports reports to .docx, .pdf,
-.xlsx and .csv. The interface is made with NiceGUI, in Python only.
+Instaparser collects public information from Instagram and Threads: profile bio, post captions and comments.
+It saves everything to a PostgreSQL database, analyses the text and exports reports to .docx, .pdf, .xlsx and .csv.
+It comes in two versions that share the same core/: a desktop app (NiceGUI, in Python only) and a console
+version with a numbered menu.
+
+Branches
+
+main        both versions: app.py (desktop app) and console.py (console menu)
+app         only the desktop app
+terminal    only the console version
+
+New work goes to main first. To bring it into the other two branches: git checkout app, then git merge main
+(the same for terminal). Each of them keeps the other version removed.
 
 Features
 
@@ -62,6 +72,13 @@ py -3.12 app.py
 
 It opens in its own window. To use it in a browser tab instead: py -3.12 app.py --browser and open http://localhost:8080.
 
+Or start the console version:
+
+py -3.12 console.py
+
+It has the same collecting and analysis in a numbered menu (16 actions), and can also save the mention graph
+and the post topic map as interactive HTML pages (PyVis) that open in the browser.
+
 Screens: Home (scraping and the giveaway), Profiles, profile page, Batch mode, Text analysis, BM25 search,
 Mention graph, Audience, Database, Settings and Sign in. "Sample data" on Home loads a made-up profile to try the app
 without scraping.
@@ -72,7 +89,8 @@ py -3.12 -m unittest
 
 5. Project structure
 
-app.py          starts the app
+app.py          starts the desktop app
+console.py      the console version (menu)
 gui/            app screens (one file per page) and service.py, which connects them to core/
 core/           everything that is not the interface:
   scraper.py         Instagram scraping, sign-in session, export
@@ -88,8 +106,6 @@ tests/          unit tests
 
 Created while running (all git-ignored): gui_state.json, instagram_session.json, threads_browser_profile/,
 media/, exports/, search_cache/, batch_progress.json, postgres_local/.
-
-The old console version (py -3.12 main.py with the numbered menu) is kept on the terminal branch.
 
 More detail: docs/GUIDE.md explains every folder, rule and formula in the code,
 and docs/BUILD.md shows how to build Instaparser.exe.

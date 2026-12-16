@@ -1,4 +1,5 @@
 """Tests for the app's Mention Graph, Database and Settings pages, dialogs, sample data and the follow check."""
+import json
 import os
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core import scraper  # noqa: E402
+from core import database, scraper  # noqa: E402
 from gui import service  # noqa: E402
 
 
@@ -244,6 +245,45 @@ class DatabasePageTests(StateTestCase):
         job.accounts[2]["state"] = "done"
         job.accounts[3]["state"] = "limited"
         self.assertEqual([a["username"] for a in service.blocked_accounts(job)], ["a", "b"])
+
+
+def _ig_frames(username: str):
+    df_p = pd.DataFrame([{"username": username, "full_name": username, "bio": "", "followers": 1,
+                          "posts_count": 1, "profile_url": f"https://www.instagram.com/{username}"}])
+    df_ps = pd.DataFrame([{"username": username, "shortcode": f"SC_{username}", "post_caption": "post",
+                           "likes": 1, "comments_count": 0, "post_url": f"https://www.instagram.com/p/SC_{username}"}])
+    return df_p, df_ps, pd.DataFrame(columns=["shortcode", "author", "comment_text"])
+
+
+class AppBatchExportTests(unittest.TestCase):
+    """Accounts exported by an earlier batch must still land in the folder chosen now."""
+
+    def test_app_batch_exports_skipped_accounts_missing_from_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "out")
+            os.makedirs(folder)
+            open(os.path.join(folder, "instagram_report_old_one_2026-12-01_10-00-00.docx"), "w").close()
+            prog_file = os.path.join(tmp, "batch_progress.json")
+            with open(prog_file, "w", encoding="utf-8") as f:
+                json.dump({"done": ["old_one", "old_two"], "done_by_fmt": {"2": ["old_one", "old_two"]}}, f)
+            accounts = [{"platform": "instagram", "username": u, "state": "skipped",
+                         "message": "processed in an earlier batch"} for u in ("old_one", "old_two")]
+            job = service.ScrapeJob(accounts, {**service.DEFAULT_OPTIONS, "batch": True, "export_fmt": "2",
+                                               "export_folder": folder, "max_posts": 1})
+            state = {**service.STATE, "accounts": {}, "runs": [], "recent": []}
+            with mock.patch.object(scraper, "BATCH_PROGRESS_FILE", prog_file), \
+                 mock.patch.object(service, "STATE", state), \
+                 mock.patch.object(service, "save_state"), \
+                 mock.patch.object(database, "get_db_stats", return_value={"connected": False}), \
+                 mock.patch.object(database, "fetch_profile_from_db", side_effect=lambda u, **k: _ig_frames(u)), \
+                 mock.patch.object(scraper, "collect_profile", side_effect=AssertionError("must not re-scrape")):
+                service._run_job(job)
+            one, two = job.accounts
+            self.assertEqual(one["state"], "skipped")
+            self.assertIn("already in the folder", one["message"])
+            self.assertEqual(two["state"], "db")
+            self.assertEqual([os.path.basename(f["path"])[:30] for f in job.exported],
+                             ["instagram_report_old_two_2026-"])
 
 
 if __name__ == "__main__":

@@ -161,5 +161,16 @@ class AnalyzeTextsTests(unittest.TestCase):
         self.assertEqual((r["texts"], r["unique_lemmas"], r["lemmas"]), (0, 0, []))
 
 
+class AnalyzeTextsLanguageTests(unittest.TestCase):
+    """Other languages are left out of the word counts, but their @mentions still count."""
+
+    def test_analysis_skips_them_but_keeps_their_mentions(self):
+        result = analytics.analyze_texts(["slava ukraini", "slava ukraine", "si es verdad @someone"])
+        self.assertEqual(result["texts"], 2)
+        self.assertEqual(dict(result["lemmas"]), {"slava": 2, "ukraine": 2})
+        self.assertEqual([n for _, n in result["pairs"]], [2])
+        self.assertEqual(result["mentions_total"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

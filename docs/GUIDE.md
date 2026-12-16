@@ -34,7 +34,8 @@ serves the same app at http://localhost:8080 instead (handy for testing).
 
 ```
 Instaparser/
-├── app.py                 start here: starts the app
+├── app.py                 starts the desktop app
+├── console.py             the console version: a numbered menu over the same core/
 ├── requirements.txt       every library the app needs
 ├── README.md              short description and how to run
 ├── sample_comments.csv    example file for "Import comments" (not in git)
@@ -68,7 +69,7 @@ Instaparser/
 │   ├── database_page.py   /database    database status and table sizes
 │   └── settings.py        /settings    accounts and default limits
 │
-├── tests/                 119 automatic checks (py -3.12 -m unittest)
+├── tests/                 126 automatic checks (py -3.12 -m unittest)
 └── docs/                  this guide and the build guide
 ```
 
@@ -105,13 +106,17 @@ The course work calls it a four-level architecture (section 3.1). In the code it
  LEVEL 4  DATA              PostgreSQL 16, search_cache/, exports/, media/
 ```
 
+The console version, [console.py](../console.py), is a second level 1. It asks its questions with
+`input()` and calls `core/` directly, because a console needs no background jobs or page state.
+Both versions share levels 3 and 4, so a fix in `core/` reaches both.
+
 ### The rules the code follows
 
 1. **Pages never touch `core/` directly.** Every page imports `gui/service.py` (and the small helper
    `gui/analytics.py`). Only those two import from `core/`. You can check this yourself:
    `Select-String -Path gui\*.py -Pattern "from core"` finds only `service.py` and `analytics.py`.
 2. **`core/` knows nothing about the interface.** No NiceGUI there. That is why `core/` can be tested
-   with plain `unittest`, and why the old console version could use the same core.
+   with plain `unittest`, and why the console version uses the same core.
 3. **Slow work never runs on the interface thread.** Collecting runs in a background thread
    (`ScrapeJob`, [gui/service.py:337](../gui/service.py#L337)). Heavy analysis runs through
    `run.io_bound(...)` on the pages. The window stays responsive and shows progress.
@@ -495,7 +500,7 @@ scraped and has no Instagram link, because the real account of that name is some
 ```powershell
 py -3.12 -m unittest
 ```
-runs all **119** checks in about 5 seconds. They never touch Instagram, your database or your
+runs all **126** checks in about 5 seconds. They never touch Instagram, your database or your
 settings: network and database calls are replaced with fakes (`unittest.mock`).
 
 | File | What it checks |
@@ -508,6 +513,7 @@ settings: network and database calls are replaced with fakes (`unittest.mock`).
 | `test_gui_analytics.py` | language detection, comments per month, URLs, cookies, file import |
 | `test_instaparser.py` | export (photo before caption, control characters, formula-like text in Excel and CSV), error types, retries, sessions, batch exports |
 | `test_db_launcher.py` | Docker / portable database start, asking before download, bad download rejected |
+| `test_console.py` | the console menu: batch with blocks and earlier exports, settings reaching `core/`, the big-profile question, HTML graphs |
 | `test_app_pages.py` | big-download question, settings, sample data, follow check, Database page |
 
 ---
@@ -516,14 +522,14 @@ settings: network and database calls are replaced with fakes (`unittest.mock`).
 
 Worth fixing in the course work before you hand it in, because the teacher may open the code:
 
-1. **Section 3.1** mentions a *console mode with a 16-command menu*. The console version was removed
-   from the main code. It is kept only on the separate git branch `terminal`. Either say that, or
-   drop the console mention.
-2. **Section 3.3** says the mention graph and topic map *can be exported to standalone HTML files with
-   PyVis*. The app doesn't do that. The graph is drawn inside the app with ECharts and exported as
-   **PNG**. PyVis isn't used anywhere.
-3. **Section 4.1** says 117 tests. There are now **119**: two were added for the formula protection
-   that section 3.2 describes (it was missing from the code and is fixed now).
+1. **Section 3.1** (console mode with a 16-command menu) and **section 3.3** (HTML graphs with PyVis)
+   are true again: `console.py` is back, on the `main` and `terminal` branches. In the desktop app
+   the graph is drawn with ECharts and saved as **PNG**; the HTML pages are a console feature.
+2. **Section 4.1** says 117 tests. There are now **126** on `main`: two for the formula protection
+   that section 3.2 describes (it was missing from the code and is fixed now), and seven for the console.
+   The `app` branch has 119 and the `terminal` branch fewer, because each runs only its own tests.
+3. The repository has three branches: `main` with both versions, `app` with only the desktop app,
+   `terminal` with only the console version. All three share the same `core/`.
 4. Everything else matches: the formulas and constants (k1 = 1.5, b = 0.75, ε = 0.25, edit distance
    1/2, Louvain, TF-IDF, Jaccard), the 6 bot checks, the 1000-post question, the 200-post pause, the
    Threads pauses (0.9–1.7 s, 3 tabs, every 40 posts), the 500,000-word cache, 6 apostrophe kinds,

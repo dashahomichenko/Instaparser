@@ -460,6 +460,7 @@ def _run_job(job: ScrapeJob):
     opts = job.options
     mode = opts.get("mode", "all")
     scraper.LARGE_DOWNLOAD_ASK = job.ask_large  # big profiles are asked about in the window instead
+    scraper.STOP_REQUESTED = job.should_stop    # Stop also cuts pauses and retry waits short
     scraper.MAX_COMMENTS_PER_POST = 0 if mode != "all" else max(1, int(opts.get("comments_per_post") or 50))
     scraper.DOWNLOAD_MEDIA = bool(opts.get("save_photos")) and mode != "profile"
     scraper.DOWNLOAD_VIDEOS = scraper.DOWNLOAD_MEDIA and bool(opts.get("save_videos"))
@@ -595,6 +596,10 @@ def _run_job(job: ScrapeJob):
                     job.status, job.note = "running", ""
     finally:
         scraper.LARGE_DOWNLOAD_ASK = None
+        scraper.STOP_REQUESTED = None
+        if job.should_stop():  # accounts that never started are dropped, not kept as "skipped"
+            job.accounts = [a for a in job.accounts if not (a["state"] == "skipped" and a["message"] == "stopped")]
+            job.index = max(0, min(job.index, len(job.accounts) - 1))
         job.finished = time.time()
         job.status = "stopped" if job.should_stop() else "done"
         after = database.get_db_stats()
@@ -1393,6 +1398,16 @@ def blocked_accounts(job: ScrapeJob | None = None) -> list[dict]:
     return [{"platform": a["platform"], "username": a["username"]} for a in job.accounts
             if a["platform"] == "instagram"
             and (a["state"] == "limited" or a["message"].startswith("Instagram is blocking"))]
+
+
+def stop_scrape_and_clear_queue() -> bool:
+    """Stop button: stops the running scrape at once and forgets the queue, so new accounts and order can be set."""
+    STATE["queue"] = []
+    save_state()
+    if JOB and JOB.active:
+        JOB.stop()
+        return True
+    return False
 
 
 def add_to_queue(platform: str, username: str) -> bool:

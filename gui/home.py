@@ -339,9 +339,10 @@ class HomeView:
         self.update_job_ui()
 
     def stop_scrape(self):
-        if service.JOB and service.JOB.active:
-            service.JOB.stop()
-            ui.notify("Stopping after the current post. Everything collected so far is saved.", type="warning")
+        if service.stop_scrape_and_clear_queue():
+            self.accounts = []
+            self.account_list.refresh()
+            ui.notify("Stopped. The queue is cleared; what was collected is saved.", type="warning")
 
     def update_job_ui(self):
         job = service.JOB

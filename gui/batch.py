@@ -43,7 +43,7 @@ class BatchView:
         self.auth = None
 
         right = page_header("Collection / Batch mode", "Several accounts in a row",
-                            "Progress is saved, so you can stop and continue later.")
+                            "Accounts already done are remembered between runs.")
         with right:
             self.auth_box = ui.column().classes("items-end gap-2.5")
         with ui.row().classes("w-full gap-6 no-wrap items-start"):
@@ -243,9 +243,9 @@ class BatchView:
         return answer == "run"
 
     def stop(self):
-        if service.JOB and service.JOB.active:
-            service.JOB.stop()
-            ui.notify("Stopping after the current post. Progress is saved.", type="warning")
+        if service.stop_scrape_and_clear_queue():
+            self.queue = []
+            ui.notify("Stopped. The queue is cleared; what was collected is saved.", type="warning")
 
     async def retry_failed(self):
         job = service.JOB

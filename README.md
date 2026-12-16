@@ -23,8 +23,8 @@ Sign in once in the browser window; the session stays in threads_browser_profile
 
 Comment import: load comments from a .csv, .xlsx or .json file without signing in.
 
-Batch mode: several accounts in one queue, with export for each account. Progress is saved, so a stopped batch
-continues where it stopped.
+Batch mode: several accounts in one queue, with export for each account. Accounts already done are remembered,
+so a later batch doesn't collect them again. Stop ends the run at once and clears the queue.
 
 Text analysis: top lemmas (Ukrainian words in their base form, with Pymorphy3), word pairs, @mentions and a word cloud.
 

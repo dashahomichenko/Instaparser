@@ -15,8 +15,9 @@ Instaparser collects public posts and comments from **Instagram** and **Threads*
 **PostgreSQL** database, and analyses the text: top words in their base form, word pairs, @mentions,
 languages, a word cloud, BM25 search with typo correction, a mention graph with friend groups,
 suspicious accounts, loyal commenters, post topics, a profile of any commenter, and fair giveaways.
-Everything can be exported to Excel, CSV, Word or PDF. It is written only in Python. The interface
-is NiceGUI, shown in its own desktop window through pywebview.
+Everything can be exported to Excel, CSV, Word or PDF. It is written only in Python and comes in two
+versions over the same code: a **desktop app** (NiceGUI, shown in its own window through pywebview)
+and a **console version** with a numbered menu.
 
 ```powershell
 py -3.12 app.py
@@ -28,6 +29,22 @@ py -3.12 app.py --browser
 ```
 serves the same app at http://localhost:8080 instead (handy for testing).
 
+```powershell
+py -3.12 console.py
+```
+starts the console version.
+
+**Branches.** The repository https://github.com/dashahomichenko/Instaparser has three:
+
+| Branch | What's in it | Tests |
+|---|---|---|
+| `main` (default) | both versions: `app.py` + `gui/` and `console.py` | 126 |
+| `app` | only the desktop app | 119 |
+| `terminal` | only the console version | 76 |
+
+All three have the same `core/`. New work goes to `main`; `git merge main` brings it into `app` and
+`terminal`, and each keeps the other version removed.
+
 ---
 
 ## 2. Folder map
@@ -36,7 +53,7 @@ serves the same app at http://localhost:8080 instead (handy for testing).
 Instaparser/
 ├── app.py                 starts the desktop app
 ├── console.py             the console version: a numbered menu over the same core/
-├── requirements.txt       every library the app needs
+├── requirements.txt       every library both versions need
 ├── README.md              short description and how to run
 ├── sample_comments.csv    example file for "Import comments" (not in git)
 │
@@ -500,7 +517,7 @@ scraped and has no Instagram link, because the real account of that name is some
 ```powershell
 py -3.12 -m unittest
 ```
-runs all **126** checks in about 5 seconds. They never touch Instagram, your database or your
+runs all **126** checks on `main` in about 5 seconds (119 on `app`, 76 on `terminal`). They never touch Instagram, your database or your
 settings: network and database calls are replaced with fakes (`unittest.mock`).
 
 | File | What it checks |
@@ -510,11 +527,11 @@ settings: network and database calls are replaced with fakes (`unittest.mock`).
 | `test_stats_language.py` | which languages are counted, English plurals |
 | `test_osint_giveaway.py` | graph weights, communities, tag farms, Jaccard, TF-IDF, the draw |
 | `test_audience.py` | Audience page data, dossier across profiles, several winners, giveaway Excel (formula-like text stays text) |
-| `test_gui_analytics.py` | language detection, comments per month, URLs, cookies, file import |
-| `test_instaparser.py` | export (photo before caption, control characters, formula-like text in Excel and CSV), error types, retries, sessions, batch exports |
+| `test_gui_analytics.py` | language detection, comments per month, URLs, cookies, file import, other languages left out of the app's word counts |
+| `test_instaparser.py` | export (photo before caption, control characters, formula-like text in Excel and CSV), error types, retries, sessions, finding earlier exports |
 | `test_db_launcher.py` | Docker / portable database start, asking before download, bad download rejected |
 | `test_console.py` | the console menu: batch with blocks and earlier exports, settings reaching `core/`, the big-profile question, HTML graphs |
-| `test_app_pages.py` | big-download question, settings, sample data, follow check, Database page |
+| `test_app_pages.py` | big-download question, settings, sample data, follow check, Database page, app batch re-exports |
 
 ---
 
@@ -528,8 +545,8 @@ Worth fixing in the course work before you hand it in, because the teacher may o
 2. **Section 4.1** says 117 tests. There are now **126** on `main`: two for the formula protection
    that section 3.2 describes (it was missing from the code and is fixed now), and seven for the console.
    The `app` branch has 119 and the `terminal` branch 76, because each runs only its own tests.
-3. The repository has three branches: `main` with both versions, `app` with only the desktop app,
-   `terminal` with only the console version. All three share the same `core/`.
+3. For the repository link, use https://github.com/dashahomichenko/Instaparser. It opens `main`,
+   which has both versions the course work describes. The three branches are listed in §1.
 4. Everything else matches: the formulas and constants (k1 = 1.5, b = 0.75, ε = 0.25, edit distance
    1/2, Louvain, TF-IDF, Jaccard), the 6 bot checks, the 1000-post question, the 200-post pause, the
    Threads pauses (0.9–1.7 s, 3 tabs, every 40 posts), the 500,000-word cache, 6 apostrophe kinds,
@@ -547,6 +564,8 @@ Worth fixing in the course work before you hand it in, because the teacher may o
 5. [core/nlp_engine.py](../core/nlp_engine.py) top to bottom: cleaning → lemmas → pairs → BM25.
 6. [core/osint.py](../core/osint.py) and [core/giveaway.py](../core/giveaway.py): short and
    independent, a good place to try changing a rule. Then run the tests and see what breaks.
+7. [console.py](../console.py): the same features as a menu. `main()` at the bottom is the menu;
+   each `run_...` function above it is one menu item, calling the same `core/` functions as the app.
 
 A good exercise to see the tests at work: in nlp_engine.py change `K1, B, EPSILON = 1.5, 0.75, 0.25`
 to `1.2, 0.75, 0.25` and run

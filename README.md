@@ -87,6 +87,9 @@ without scraping.
 
 py -3.12 -m unittest
 
+They take a few seconds and never touch Instagram, the database or your settings. Each branch runs its own
+set: 126 tests on main, 119 on app (core + app), 76 on terminal (core + console).
+
 5. Project structure
 
 app.py          starts the desktop app

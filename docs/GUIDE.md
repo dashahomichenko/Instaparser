@@ -147,11 +147,14 @@ Take "Start scraping" on Home for `@some_shop`:
    in a thread. It redirects `print()` into `LogBuffer` ([gui/service.py:41](../gui/service.py#L41))
    through `_Tee` ([gui/service.py:78](../gui/service.py#L78)). That's how the console messages of
    `core/` appear live in the window's log.
-3. **Core** `scraper.get_or_sync_profile` ([core/scraper.py:543](../core/scraper.py#L543)) first
+3. **Core** `scraper.get_or_sync_profile` ([core/scraper.py:559](../core/scraper.py#L559)) first
    reads what is already in the database. Then it asks Instagram only for what is new or changed.
 4. Every batch of posts is saved with `database.save_to_postgres` (UPSERT, see §4).
 5. If it is a batch with an export format, the service exports each account and records progress
-   in `batch_progress.json`, so a stopped batch continues where it stopped.
+   in `batch_progress.json`, so accounts already done are not collected again in a later batch.
+   **Stop** ends the run at once (it also cuts pauses and retry waits short, through
+   `scraper.STOP_REQUESTED`), drops the accounts that had not started and clears the queue, so you can
+   add accounts and change their order before the next start.
 6. The **page** polls the job with a `ui.timer` and redraws the progress bar, ETA and log.
    `gui/layout.py`'s `_job_watch` shows the same progress in the sidebar on every page.
 
@@ -207,17 +210,17 @@ Uses **instaloader** with your session cookies and Instagram's mobile API.
 | Ask before a big download | profile with more than **1000** posts and "all posts" chosen → offer 500 / 1000 / all | `LARGE_DOWNLOAD_THRESHOLD`, line 45 |
 | Comments per post | **50** by default (changeable in Settings) | `MAX_COMMENTS_PER_POST`, line 53 |
 | Long pause | every **200** posts, wait 12–25 s | `BATCH_PAUSE_EVERY`, line 47 |
-| Instagram's own limit | about **200 requests per 30 min**; the waits are shown in the log | `VisibleRateController`, line 284 |
-| Retries | up to **6** tries, wait 30 s, 60 s, 120 s … (max 600 s) | `iphone_json_with_retry`, line 200 |
+| Instagram's own limit | about **200 requests per 30 min**; the waits are shown in the log | `VisibleRateController`, line 298 |
+| Retries | up to **6** tries, wait 30 s, 60 s, 120 s … (max 600 s); Stop ends the wait at once | `iphone_json_with_retry`, line 212 |
 | Stop a batch | after **2** blocked accounts in a row, or at once if the session is invalid | `BATCH_MAX_CONSECUTIVE_BLOCKS`, line 50 |
-| Stop early on re-collect | **10** unchanged posts in a row, when the database already has 20+ posts of the profile | line 750 |
+| Stop early on re-collect | **10** unchanged posts in a row, when the database already has 20+ posts of the profile | line 766 |
 | Photos | shrunk so the longer side is **640 px** | `MEDIA_MAX_SIDE`, line 58 |
 
 **Retry wait formula:** `wait = min(30 · 2^i, 600)` seconds for try `i` = 0, 1, 2 … This is
 called *exponential backoff*: each failure doubles the wait, so a short network problem passes quickly
 and a longer one doesn't hammer Instagram.
 
-**Error types** (`classify_instagram_error`, [core/scraper.py:155](../core/scraper.py#L155)) decide
+**Error types** (`classify_instagram_error`, [core/scraper.py:167](../core/scraper.py#L167)) decide
 what to do:
 
 | Type | Instagram's message contains | What the app does |
@@ -239,11 +242,11 @@ are blocked to save time (`_block_heavy`, line 201).
 | Replies | **3** posts open at the same time (`REPLY_TABS`) |
 | Long pause | every **40** posts, wait 10–20 s |
 
-### Export: `export_data`, [core/scraper.py:1084](../core/scraper.py#L1084)
+### Export: `export_data`, [core/scraper.py:1100](../core/scraper.py#L1100)
 
 | Format | How | Detail |
 |---|---|---|
-| Excel + CSV | pandas + openpyxl | 3 sheets: Profile, Posts, Comments. Invisible control characters and time zones are removed first, because Excel files can't hold them (`_sanitize_df_for_excel`, line 1068). **Formula safety:** openpyxl saves any text starting with `=` as a formula, so a comment like `=)) дякую` broke the file. `keep_text_in_excel` (line 1039) turns those cells back into plain text, unchanged. In CSV, text Excel would run as a formula (`=…`, or `+ - @` with a function call like `@SUM(…)`) gets a `'` in front (`protect_csv_formulas`, line 1057); `@anna дякую` and `+380…` stay as they are. The giveaway Excel report uses the same protection |
+| Excel + CSV | pandas + openpyxl | 3 sheets: Profile, Posts, Comments. Invisible control characters and time zones are removed first, because Excel files can't hold them (`_sanitize_df_for_excel`, line 1084). **Formula safety:** openpyxl saves any text starting with `=` as a formula, so a comment like `=)) дякую` broke the file. `keep_text_in_excel` (line 1055) turns those cells back into plain text, unchanged. In CSV, text Excel would run as a formula (`=…`, or `+ - @` with a function call like `@SUM(…)`) gets a `'` in front (`protect_csv_formulas`, line 1073); `@anna дякую` and `+380…` stay as they are. The giveaway Excel report uses the same protection |
 | Word | python-docx | each post: photo first, then caption, then comments |
 | PDF | docx2pdf | makes the Word file, then lets **Microsoft Word** convert it. That's why PDF takes 25–35 s and needs Word installed |
 
@@ -469,7 +472,7 @@ for c in random.Random(seed).sample(candidates, len(candidates)):
 - **Reserve winner** ("Pick again" on Home, [gui/home.py:535](../gui/home.py#L535)): a new draw
   without the current winners, with its own seed made from the first one, e.g.
   `2026-12-15-101500/reserve 1`. So the reserve can be checked the same way.
-- **"Must follow" check** (in `service.giveaway`, [gui/service.py:802](../gui/service.py#L802)): a
+- **"Must follow" check** (in `service.giveaway`, [gui/service.py:807](../gui/service.py#L807)): a
   drawn person who doesn't follow the account is skipped and the next one is taken. It gives up after
   **10** such people (`MAX_FOLLOW_CHECKS`). This is the only giveaway step that asks Instagram.
 - **Save to Excel** writes three sheets: Rules, Winners, Participants (`result_tables`).
@@ -501,7 +504,7 @@ redrawn is deleted with it and never fires again. So timers are created in a sta
 **State that survives a restart** is kept in `gui_state.json` by `service.STATE` / `save_state()`:
 settings, the queue, recent tasks, the last runs, the current profile, the analysis scope.
 
-**Sample data** (`load_demo_data`, [core/scraper.py:958](../core/scraper.py#L958)) is a made-up
+**Sample data** (`load_demo_data`, [core/scraper.py:974](../core/scraper.py#L974)) is a made-up
 coffee shop, @coffee_lviv. It lives only in memory and is never saved to the database. It can't be
 scraped and has no Instagram link, because the real account of that name is someone else's.
 

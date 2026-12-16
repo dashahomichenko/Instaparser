@@ -622,7 +622,9 @@ def get_or_sync_threads_profile(username: str, max_posts: int | None = None, max
                         pause = random.randint(*LONG_PAUSE)
                         sys.stdout.write("\n")
                         print(f"Оброблено {opened} постів. Відпочиваємо {pause} с, щоб не навантажувати Threads...")
-                        time.sleep(pause)
+                        end = time.time() + pause
+                        while time.time() < end and not (should_stop and should_stop()):
+                            time.sleep(0.25)
                 if to_fetch:
                     sys.stdout.write("\n")
             finally:

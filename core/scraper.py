@@ -58,6 +58,18 @@ MEDIA_DIR = os.path.join(ROOT_DIR, "media")
 MEDIA_MAX_SIDE = 640  # довша сторона зображення після стиснення, px
 # У пакетному режимі не ставимо запитань про "забагато постів"
 LARGE_DOWNLOAD_ASK = None  # застосунок підставляє свою функцію (requested, available) -> max_posts і питає у вікні
+STOP_REQUESTED = None  # застосунок підставляє функцію () -> bool: кнопка «Stop» перериває паузи й повтори
+
+
+def stop_requested() -> bool:
+    return bool(STOP_REQUESTED and STOP_REQUESTED())
+
+
+def wait(seconds: float):
+    """Пауза, яку кнопка «Stop» перериває одразу, а не після її завершення."""
+    end = time.time() + seconds
+    while time.time() < end and not stop_requested():
+        time.sleep(min(0.25, max(0.0, end - time.time())))
 
 
 def _media_folder(username: str) -> str:
@@ -204,12 +216,14 @@ def iphone_json_with_retry(L, path: str, params: dict, attempts: int = 6):
             return L.context.get_iphone_json(path, params)
         except Exception as e:
             # Недійсна сесія чи checkpoint не минають від очікування — одразу передаємо помилку далі
-            if i == attempts - 1 or classify_instagram_error(e) in ("login", "checkpoint"):
+            if i == attempts - 1 or classify_instagram_error(e) in ("login", "checkpoint") or stop_requested():
                 raise
-            wait = min(30 * (2 ** i), 600)
+            pause = min(30 * (2 ** i), 600)
             sys.stdout.write("\n")
-            print(f"Помилка запиту ({type(e).__name__}). Повтор {i + 1}/{attempts - 1} через {wait} с...")
-            time.sleep(wait)
+            print(f"Помилка запиту ({type(e).__name__}). Повтор {i + 1}/{attempts - 1} через {pause} с...")
+            wait(pause)
+            if stop_requested():
+                raise
 
 
 AUTH_COOKIE_NAMES = ("sessionid", "ds_user_id", "csrftoken", "rur", "shbid", "shbts")
@@ -390,6 +404,8 @@ def fetch_comments_by_shortcode(sc: str, L: instaloader.Instaloader, max_comment
                         })
             next_id = res.get("next_min_id")
             if not next_id or not res.get("has_more_comments", True):
+                break
+            if stop_requested():
                 break
             params["min_id"] = next_id
             time.sleep(0.3)
@@ -742,7 +758,7 @@ def get_or_sync_profile(url: str, max_posts: int | None = None, progress_cb=None
                                 pause = random.randint(*BATCH_PAUSE_SECONDS)
                                 sys.stdout.write("\n")
                                 print(f"Оброблено {processed_count} постів. Відпочиваємо {pause} с, щоб не отримати ліміт...")
-                                time.sleep(pause)
+                                wait(pause)
 
                             if max_posts is not None and processed_count >= max_posts:
                                 break

@@ -286,5 +286,48 @@ class AppBatchExportTests(unittest.TestCase):
                              ["instagram_report_old_two_2026-"])
 
 
+class StopTests(StateTestCase):
+    """Stop ends the run at once, drops the accounts that never started and forgets the queue."""
+
+    def test_waits_and_retries_end_as_soon_as_stop_is_pressed(self):
+        with mock.patch.object(scraper, "STOP_REQUESTED", lambda: True):
+            started = time.time()
+            scraper.wait(30)
+            self.assertLess(time.time() - started, 1)
+            L = mock.Mock()
+            L.context.get_iphone_json.side_effect = ConnectionError("timeout")
+            with self.assertRaises(ConnectionError):
+                scraper.iphone_json_with_retry(L, "api/v1/x/", {})
+            self.assertEqual(L.context.get_iphone_json.call_count, 1)  # no 30 s wait and no second try
+
+    def test_stop_drops_the_accounts_that_did_not_start(self):
+        accounts = [{"platform": "instagram", "username": u} for u in ("first", "second", "third")]
+        job = service.ScrapeJob(accounts, dict(service.DEFAULT_OPTIONS))
+
+        def collect(platform, username, max_posts, progress_cb=None, should_stop=None):
+            self.assertEqual(scraper.STOP_REQUESTED, job.should_stop)
+            job.stop()  # pressed while the first account is being scraped
+            return _ig_frames(username)
+
+        with mock.patch.object(database, "get_db_stats", return_value={"connected": False}), \
+             mock.patch.object(scraper, "collect_profile", side_effect=collect) as collect_mock:
+            started = time.time()
+            service._run_job(job)
+        self.assertLess(time.time() - started, 5)  # no 15-30 s pause before the next account
+        self.assertEqual(collect_mock.call_count, 1)
+        self.assertEqual([a["username"] for a in job.accounts], ["first"])
+        self.assertEqual(job.status, "stopped")
+        self.assertIsNone(scraper.STOP_REQUESTED)
+
+    def test_stop_button_forgets_the_queue(self):
+        service.STATE["queue"] = [{"platform": "instagram", "username": "a"},
+                                  {"platform": "threads", "username": "b"}]
+        job = service.ScrapeJob(service.STATE["queue"], {})
+        with mock.patch.object(service, "JOB", job):
+            self.assertTrue(service.stop_scrape_and_clear_queue())
+        self.assertEqual(service.STATE["queue"], [])
+        self.assertTrue(job.should_stop())
+
+
 if __name__ == "__main__":
     unittest.main()

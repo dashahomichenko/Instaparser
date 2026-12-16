@@ -5,7 +5,7 @@ each other, and the rules and formulas behind every analysis. It follows the sam
 course work, so each chapter there has a matching part of the code here.
 
 Links like [core/nlp_engine.py:408](../core/nlp_engine.py#L408) open the exact line.
-For building the .exe, see [BUILD.md](BUILD.md).
+For building the .exe, see [BUILD.md](BUILD.md) (on the `main` and `app` branches).
 
 ---
 
@@ -527,7 +527,7 @@ Worth fixing in the course work before you hand it in, because the teacher may o
    the graph is drawn with ECharts and saved as **PNG**; the HTML pages are a console feature.
 2. **Section 4.1** says 117 tests. There are now **126** on `main`: two for the formula protection
    that section 3.2 describes (it was missing from the code and is fixed now), and seven for the console.
-   The `app` branch has 119 and the `terminal` branch fewer, because each runs only its own tests.
+   The `app` branch has 119 and the `terminal` branch 76, because each runs only its own tests.
 3. The repository has three branches: `main` with both versions, `app` with only the desktop app,
    `terminal` with only the console version. All three share the same `core/`.
 4. Everything else matches: the formulas and constants (k1 = 1.5, b = 0.75, ε = 0.25, edit distance

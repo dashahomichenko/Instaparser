@@ -1,7 +1,6 @@
 """Instaparser desktop app.
 
-    py -3.12 app.py             opens the app in its own window
-    py -3.12 app.py --browser   serves it at http://localhost:8080 instead
+    py -3.12 app.py   opens the app in its own window
 """
 
 if __name__ == "__main__":

@@ -25,11 +25,6 @@ py -3.12 app.py
 opens the desktop window.
 
 ```powershell
-py -3.12 app.py --browser
-```
-serves the same app at http://localhost:8080 instead (handy for testing).
-
-```powershell
 py -3.12 console.py
 ```
 starts the console version.
